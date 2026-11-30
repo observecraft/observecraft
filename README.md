@@ -50,7 +50,7 @@ you already have and point them at your own install.
 - **One product, not a stack to assemble.** Logs, APM, infrastructure, RUM, security, monitors, incidents and
   on-call share one UI, one query syntax and one set of users and roles.
 - **Fast and durable.** A Rust API over ClickHouse. The intake writes everything to Kafka before answering, so
-  restarts and storage outages don't lose data.
+  restarts and storage outages don't lose data. See [Performance](#performance).
 - **Built for teams.** Organizations, SSO (SAML, OIDC), MFA, roles, teams, an audit trail, and Assist, an AI
   assistant that runs on the model provider you choose.
 
@@ -276,6 +276,22 @@ Monitors alert before things break (disk at 75 %/85 %, full within 14/7 days, no
 lag, Postgres connections, too many parts); set `selfMonitoring.notify` to the handles they notify. They can't
 report that ObserveCraft itself is down: set `selfMonitoring.heartbeatUrl` to a dead man's switch outside the
 install (a healthchecks.io check, Better Stack, Cronitor), which alerts when the calls stop.
+
+## Performance
+
+Log ingestion on one laptop (Apple M4 Max, 16 cores, 64 GiB, Docker), with VictoriaMetrics'
+[logs-benchmark](https://github.com/VictoriaMetrics/logs-benchmark) writer sending OTLP logs (~1 KB lines) and the
+whole stack on the same machine:
+
+| | Stored lines/s | CPU, whole stack | Disk per million lines |
+|---|---|---|---|
+| **ObserveCraft 0.14** | ~89k, no Kafka lag | 8.7 cores | 123 MiB |
+| ClickStack 2.39 | ~92k (its ceiling) | 5.1 cores | 79 MiB |
+| VictoriaLogs 1.53 | ≥ 99k (the generator's ceiling, not VictoriaLogs') | 2.0 cores | 58 MiB |
+
+Throughput is in the same range; ObserveCraft uses more CPU and disk per line today, and that is where the work goes
+next. Metrics: ~200k samples/s across 3 million series on 6.1 cores. Method, raw numbers and how they changed between
+releases (0.12 stored ~11k lines/s) are in [docs/benchmarks](docs/benchmarks/).
 
 ## Architecture
 
