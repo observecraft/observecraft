@@ -5,25 +5,21 @@
   <img alt="ObserveCraft" src="docs/assets/banner-light.svg" width="560">
 </picture>
 
-**Open-source, self-hosted observability platform: logs, metrics, traces, dashboards, monitors, incidents and CI
-visibility in one place, built on OpenTelemetry and ClickHouse.**
+**Open-source, self-hosted observability that speaks Datadog.**<br>
+Logs, metrics, traces, RUM, security, monitors and incidents on servers you run. Keep the Datadog Agent and SDKs
+you already have and point them at your own install.
 
 [![CI](https://github.com/observecraft/observecraft/actions/workflows/ci.yml/badge.svg)](https://github.com/observecraft/observecraft/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/observecraft/observecraft?sort=semver)](https://github.com/observecraft/observecraft/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178c6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
-[![React](https://img.shields.io/badge/React-18-61dafb?logo=react&logoColor=black)](https://react.dev)
+[![GitHub stars](https://img.shields.io/github/stars/observecraft/observecraft?style=flat&logo=github)](https://github.com/observecraft/observecraft/stargazers)
+[![Rust](https://img.shields.io/badge/Rust-1.94%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![ClickHouse](https://img.shields.io/badge/ClickHouse-storage-ffcc01?logo=clickhouse&logoColor=black)](https://clickhouse.com)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-native-425cc7?logo=opentelemetry&logoColor=white)](https://opentelemetry.io)
-<br>
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
-[![GitHub stars](https://img.shields.io/github/stars/observecraft/observecraft?style=flat&logo=github)](https://github.com/observecraft/observecraft/stargazers)
-[![GitHub issues](https://img.shields.io/github/issues/observecraft/observecraft)](https://github.com/observecraft/observecraft/issues)
-[![Last commit](https://img.shields.io/github/last-commit/observecraft/observecraft)](https://github.com/observecraft/observecraft/commits/main)
 
-[Features](#features) · [Quickstart](#quickstart) · [Architecture](#architecture) · [Configuration](#configuration) ·
-[Contributing](#contributing) · [Support](#support-observecraft) · [License](#license)
+**[Website](https://observecraft.com)** · **[Docs](https://observecraft.com/docs/)** ·
+**[Try it](#try-it-in-two-minutes)** · [Datadog compatibility](https://observecraft.com/datadog-compatibility/) ·
+[Roadmap](https://observecraft.com/roadmap/) · [Changelog](https://observecraft.com/changelog/)
 
 </div>
 
@@ -35,40 +31,45 @@ visibility in one place, built on OpenTelemetry and ClickHouse.**
 
 ## Why ObserveCraft?
 
-- **One place for your telemetry.** Search logs, explore traces, chart metrics, alert on all of them and run incidents
-  without stitching five tools together.
-- **Open standards in, your storage underneath.** Send data with OpenTelemetry or Vector; it lands in ClickHouse
+- **Your Datadog setup works as is.** The intake accepts the Datadog Agent, the dd-trace libraries, DogStatsD and
+  Datadog's log formats, and the server answers Datadog's management API, so Datadog's Terraform provider manages
+  monitors, dashboards and SLOs here. Point the Agent's intake URLs at ObserveCraft
+  ([how](https://observecraft.com/docs/sending-data/datadog-agent/)):
+
+  ```yaml
+  # datadog.yaml
+  api_key: ocik_…
+  dd_url: https://intake.observecraft.example.com            # metrics
+  apm_config: { apm_dd_url: https://intake.observecraft.example.com }
+  logs_config: { logs_dd_url: intake.observecraft.example.com:443, force_use_http: true }
+  ```
+
+- **OpenTelemetry native.** OTLP over HTTP and gRPC for traces, metrics and logs, from any SDK or Collector.
+- **No per-host or per-GB pricing.** MIT-licensed and self-hosted: the data stays in your network, in ClickHouse
   tables you own and can query directly.
-- **Fast and durable.** A Rust (axum) API over ClickHouse columnar storage. The intake writes what it accepts to
-  Kafka before answering, so processing restarts and storage outages don't lose data, and live tail streams from it.
-- **Enterprise-ready auth from day one.** Password + MFA, SAML 2.0, OpenID Connect, RBAC, application keys and an
-  audit trail.
-- **Multi-tenant.** Organizations keep their users, SSO, content and telemetry apart; one account can belong to
-  several organizations and switch between them.
-- **Self-hosted and MIT-licensed.** No per-host or per-GB pricing, and no data leaving your network.
+- **One product, not a stack to assemble.** Logs, APM, infrastructure, RUM, security, monitors, incidents and
+  on-call share one UI, one query syntax and one set of users and roles.
+- **Fast and durable.** A Rust API over ClickHouse. The intake writes everything to Kafka before answering, so
+  restarts and storage outages don't lose data.
+- **Built for teams.** Organizations, SSO (SAML, OIDC), MFA, roles, teams, an audit trail, and Assist, an AI
+  assistant that runs on the model provider you choose.
 
 ## Features
 
-| | Area | Highlights |
-|---|---|---|
-| 📜 | **Logs** | Query language with facets, histogram, live tail (SSE), anomaly insights, list/timeseries/top-list/table/tree-map/pie visualizations, trace ↔ log links |
-| 🔀 | **Splunk migration** | Translate SPL searches step by step (filters, stats, timechart, top, macros) and import exported alerts and dashboards as log monitors and dashboards after a review |
-| 🗂️ | **Log indexes** | Per-org indexes (Datadog model): filters route each log to the first matching index, each with its own retention, daily quota and sampled exclusion filters; Live Tail and archives still get every log |
-| 🗄️ | **Log archives** | Hourly Parquet archives in your own S3-compatible bucket, Archive Search with DuckDB (no rehydration needed), rehydration back into the explorer with scan limits |
-| 📤 | **Log forwarding** | Custom destinations: logs matching a query, after pipelines, forwarded to an HTTP endpoint, Splunk HEC or Elasticsearch with tag filtering; Flex Logs tier for longer index retention; all Logs Configuration resources managed with Datadog's Terraform provider (`datadog_logs_*`) |
-| 🧭 | **APM** | Service catalog, endpoints, recommendations (N+1 queries, error hot spots), deployments, service pages with latency/error breakdowns |
-| 🌐 | **Cloud Network Monitoring** | Traffic between clients and servers grouped by any tag (service, availability zone, namespace, pod, host, IP, port): volume, throughput, TCP retransmits, latency and jitter, connections; DNS view (requests, response time, timeouts, SERVFAIL, NXDOMAIN by domain); summary graphs, client/server facets, flow side panel, network map |
-| 🔥 | **Continuous Profiler** | Datadog profiler uploads: CPU and memory per service over time, merged flame graphs with endpoint and package breakdowns, profile list, A/B comparison with differences coloured, CPU-burst insights with review status |
-| 🔎 | **Trace explorer** | Span and trace search, facets, group-by analytics, flame graph, waterfall, span list, service map, span ↔ host metrics, logs and processes |
-| 📈 | **Metrics** | Explorer and summary, query engine (`avg:system.cpu.user{env:prod} by {host}`), gauges, counters, histograms, exponential histograms and summaries (`http.server.request.duration.p95`), span-derived `trace.*` metrics |
-| 🧩 | **Dashboards** | Drag-and-drop dashboards, lists, starring, built-in host and APM dashboards |
-| 🖥️ | **Infrastructure** | Host list and map, host details with metrics, processes, pods, containers, spans and logs; Processes explorer; Event Management (All Events) |
-| ☸️ | **Containers** | Kubernetes Overview and Explorer (pods, workloads, nodes, network, policies, storage, access control, CRDs, containers, container images) with facets, group-by, map and side panels (YAML, logs, APM, metrics, events, monitors); Resource Utilization; ECS Explorer (tasks, task definitions, services, clusters). Collector manifests in `deploy/examples/kubernetes`, ECS (FireLens + ADOT) in `deploy/examples/ecs` |
-| 🚨 | **Monitors** | Metric, APM, log and change monitors; warn/alert thresholds with recovery; backtesting; downtimes; notifications to webhooks (HMAC-signed), Slack and email with retries; quality checks |
-| 🧯 | **Incidents** | Declare, triage, timeline, impacts, follow-ups and analytics |
-| 🚀 | **Software Delivery** | CI pipeline explorer, flaky-test management, DORA metrics from OpenTelemetry CI/CD semantic conventions; GitLab CI pipelines pulled through GitLab's API (no inbound access needed) |
-| 🤖 | **MCP server** | AI agents (Claude Code, IDE assistants) query logs, metrics, traces, monitors, incidents, dashboards and security findings over the Model Context Protocol with an application key; read-only tools, audited ([docs/mcp.md](docs/mcp.md)) |
-| 🔐 | **Identity & tenancy** | Organizations with an instance admin console, one account across orgs, password + TOTP MFA, SAML 2.0, OIDC, roles, teams, SAML group mappings, application and ingest API keys, audit trail |
+Each area is documented on **[observecraft.com/docs](https://observecraft.com/docs/)**.
+
+| Area | What you get |
+|---|---|
+| **Logs** | Explorer, live tail, pipelines with Datadog's integration library, indexes, archives in your bucket, forwarding, Sensitive Data Scanner, Splunk SPL migration |
+| **Metrics & dashboards** | Datadog query syntax, OpenTelemetry and Prometheus metrics, dashboards, notebooks, sheets, SQL editor, reports, every Datadog integration dashboard |
+| **APM** | Service pages, trace explorer, service map, Error Tracking, Continuous Profiler, Database Monitoring, Data Streams |
+| **Infrastructure** | Hosts, host map, Kubernetes and ECS explorers, autoscaling, remediation and live rollouts, Cloud Network Monitoring, GPU monitoring, Cloud Cost (AWS and Azure bills) |
+| **Digital experience** | RUM and Session Replay from Datadog's browser and mobile SDKs, product analytics, API and browser synthetic tests, AI Testing |
+| **Software delivery** | CI pipelines and tests (GitLab CI included), DORA metrics, feature flags over OpenFeature |
+| **Security** | Cloud SIEM with content packs, App & API Protection, Workload Protection, Cloud Security with AWS scans, Code Security, AI Guard, fixes proposed by Assist |
+| **Respond** | Monitors and SLOs, Event Management, incidents, on-call, status pages, workflow automation, Slack app |
+| **AI** | Assist (chat, investigations, security verdicts, coding agent), an MCP server for AI agents, LLM Observability |
+| **Integrations** | Datadog's integrations-core catalog, AWS, Azure and Google Cloud crawlers, about 90 API connectors, Vanta |
 
 <details>
 <summary><b>📸 More screenshots</b></summary>
@@ -91,9 +92,25 @@ visibility in one place, built on OpenTelemetry and ClickHouse.**
 
 </details>
 
-## Quickstart
+## Try it in two minutes
 
-**Requirements:** Docker (Docker Desktop, OrbStack, Colima, …), Rust ≥ 1.89, Node.js ≥ 20, and `libxmlsec1` + `libxslt`
+With Docker, run the published image, its databases and a demo data generator:
+
+```bash
+git clone https://github.com/observecraft/observecraft.git && cd observecraft
+OC_INSTANCE_ADMIN_EMAIL=you@example.com docker compose -f deploy/docker-compose.yml --profile app up -d
+docker compose -f deploy/docker-compose.yml logs server | grep "Set the admin password"
+```
+
+Open the link from the log to set your password, then go to **http://localhost:8080**. The demo generator sends
+traces, logs, metrics and CI pipelines, so the explorers have data right away. To run ObserveCraft for real, see
+[Deploy on Kubernetes](#deploy-on-kubernetes).
+
+If you like where this is going, a ⭐ helps other people find the project.
+
+## Develop locally
+
+**Requirements:** Docker (Docker Desktop, OrbStack, Colima, …), Rust ≥ 1.94, Node.js ≥ 20, and `libxmlsec1` + `libxslt`
 for SAML (`brew install libxmlsec1 libxslt` on macOS, `apt install libxmlsec1-dev libxml2-dev libxslt1-dev pkg-config`
 on Debian/Ubuntu).
 
@@ -386,31 +403,10 @@ Found a vulnerability? Please report it privately; see [CONTRIBUTING.md](CONTRIB
 
 ## Project status
 
-ObserveCraft is under active development and **not yet production-ready**: APIs and schemas may still change between
-releases.
-
-| Area | Status |
-|---|---|
-| Ingest (OTLP HTTP/gRPC, Datadog logs and metrics APIs), API keys, organizations | ✅ Live |
-| Helm charts (platform; OpenTelemetry Collector agent), Datadog Agent / Operator examples | ✅ Live |
-| Logs, live tail, log indexes (retention, quotas, exclusions), archives, Archive Search, rehydration, trace ↔ log links | ✅ Live (ClickHouse, S3 + DuckDB) |
-| APM, trace explorer, metrics (all OTLP types), dashboards, infrastructure | ✅ Live (ClickHouse) |
-| APM settings: span flow overview, default environment and primary tags, ingestion per service, span-based metrics and retention filters (Terraform `datadog_spans_metric`, `datadog_apm_retention_filter` / `_order`), span pipelines | ✅ Live (ClickHouse, Postgres); retention filters and pipelines not applied to incoming spans yet |
-| Monitors (metric, APM, log) with webhook / Slack / email notifications, downtimes, incidents | ✅ Live (Postgres) |
-| Identity, SSO, audit trail | ✅ Live (Postgres) |
-| CI visibility, flaky tests, DORA metrics | ✅ Live (ClickHouse) |
-| Error tracking, integrations catalog | 🧪 UI with in-browser mocks |
-| Log pipelines (parsing, remapping), logs → metrics, self-serve signup and per-org usage limits (SaaS mode) | 🗺️ Planned |
-| Datadog Agent / Cluster Agent (Helm chart, Operator): metrics, distributions, logs, APM from dd-trace libraries, service checks, Kubernetes, host metadata, live processes and containers, events, continuous profiles, network connections (system-probe) | ✅ Live |
-| PagerDuty / on-call | 🗺️ Planned |
-| RUM: applications (Terraform `datadog_rum_application`), browser and mobile SDK events, Summary, Explorer | ✅ Live (ClickHouse, Postgres) |
-| RUM Session Replay: browser recordings, player, playlists, watch history, heatmaps; Product Analytics | ✅ Live (ClickHouse, Postgres) |
-| Cloud SIEM: content packs (CloudTrail, Okta, GitHub, Kubernetes audit, web servers, …), log detection rules and suppressions (Terraform `datadog_security_monitoring_rule` / `_suppression`), signals and triage; Security overview, inbox and research feed (CISA KEV) | ✅ Live (ClickHouse, Postgres) |
-| Cloud Security: host and container image vulnerabilities from the Agent's SBOMs, Kubernetes and host misconfigurations, inventory, infrastructure packages, CVE explorer | ✅ Live (Postgres, ClickHouse) |
-| App & API Protection: security traces from the tracers' AppSec spans, attackers and users, API endpoints and findings (OWASP API Top 10), In-App WAF custom rules, exclusion filters and policies (Terraform `datadog_appsec_waf_custom_rule` / `_exclusion_filter`), denylist and detection rules | ✅ Live (ClickHouse, Postgres); not yet pushed to tracers |
-| Workload Protection: the Agent's runtime security events, agent policies and rules (Terraform `datadog_csm_threats_policy` / `_agent_rule`), Agents and coverage, `workload_security` detection rules and signals, `workload_activity` findings, MITRE ATT&CK coverage | ✅ Live (ClickHouse, Postgres); policies reach Agents as downloaded files |
-| AI Guard: the tracers' AI Guard SDK evaluate endpoint with our own evaluator (prompt injection, jailbreak, prompt extraction, exfiltration, destructive tool calls, sensitive data), Investigate with the conversation timeline, Signals, Discover (AI services and model providers from LLM spans), Playground, per-service blocking | ✅ Live (ClickHouse, Postgres) |
-| Live debugger | 🗺️ Planned |
+ObserveCraft is at 0.x and releases often: before 1.0, a minor version may change APIs, schemas and chart values, so
+read the [release notes](https://github.com/observecraft/observecraft/releases) before upgrading. What works today,
+what is in progress and what comes next is on the **[roadmap](https://observecraft.com/roadmap/)**; what each
+product doesn't do yet is listed on its docs pages.
 
 ## Contributing
 
