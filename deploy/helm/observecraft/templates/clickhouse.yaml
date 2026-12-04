@@ -57,6 +57,18 @@ data:
       <trace_log remove="1"/>
       <processors_profile_log remove="1"/>
       <query_views_log remove="1"/>
+      <!-- The other system logs have no TTL by default and grow until the disk is full (text_log
+           records at trace level, ~2 GB a day on a small install): keep a week, text_log at
+           information level for 3 days. A changed TTL makes ClickHouse rename the old table to
+           <name>_<n> and create a new one; drop the renamed ones by hand. -->
+      <text_log><level>information</level><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></text_log>
+      <query_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_log>
+      <part_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></part_log>
+      <metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></metric_log>
+      <query_metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_metric_log>
+      <asynchronous_metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></asynchronous_metric_log>
+      <error_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></error_log>
+      <background_schedule_pool_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></background_schedule_pool_log>
     </clickhouse>
   observecraft-users.xml: |
     <clickhouse>
