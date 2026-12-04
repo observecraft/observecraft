@@ -38,9 +38,12 @@ const CHUNKS_PER_RUN: usize = 12;
 const CLAIM_SECONDS: f64 = 300.0;
 const MINUTE_MS: i64 = 60_000;
 const ARRIVAL_RETENTION_MS: i64 = 30 * 24 * HOUR_MS;
-// Automatic repair covers the default Kafka replay window. Older samples need an explicit
-// rebuild with verified raw coverage: blindly replacing aggregates after raw TTL expiry loses history.
-const REPAIR_HORIZON_MS: i64 = 72 * HOUR_MS;
+// Late samples are re-rolled while their raw samples are surely kept: a day less than the shortest
+// raw retention (`METRIC_RETENTION_TIERS`, 7 days). It covers Kafka replays and CloudWatch's daily
+// metrics (S3 sizes arrive days after their bucket). Older ones are skipped and logged: re-rolling a
+// bucket after raw TTL expiry would replace its aggregates with less, and halting the org would stop
+// every rollup after it.
+const REPAIR_HORIZON_MS: i64 = 6 * 24 * HOUR_MS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tier {
@@ -271,6 +274,7 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, 
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct Arrival {
         bucket: Option<u32>,
+        stale: u64,
     }
     let (from,): (i64,) = sqlx::query_as("SELECT (extract(epoch FROM arrivals_until) * 1000)::bigint FROM metric_rollups WHERE org_id = $1 AND tier = '5m'")
         .bind(org)
@@ -285,13 +289,17 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, 
         "metric arrival cursor is older than 30 days; rebuild rollups before resuming this organization"
     );
     let p = read_progress(pg, org).await?;
-    let Arrival { bucket: late } = ch
+    let horizon = floor(now - REPAIR_HORIZON_MS, FIVE_MINUTES_MS);
+    let Arrival { bucket: late, stale } = ch
         .query(
-            "SELECT minOrNull(toUnixTimestamp(Bucket)) AS bucket FROM otel.metrics_arrivals \
+            "SELECT minOrNullIf(toUnixTimestamp(Bucket), Bucket >= toDateTime(intDiv(?, 1000))) AS bucket, \
+             countIf(Bucket < toDateTime(intDiv(?, 1000))) AS stale FROM otel.metrics_arrivals \
              WHERE OrgId = {oc_org:String} AND ArrivalMinute >= toDateTime(intDiv(?, 1000)) \
              AND ArrivalMinute < toDateTime(intDiv(?, 1000)) AND Bucket < toDateTime(intDiv(?, 1000)) \
              AND ArrivalMinute >= Bucket + INTERVAL 5 MINUTE + toIntervalSecond(?)",
         )
+        .bind(horizon)
+        .bind(horizon)
         .bind(from)
         .bind(to)
         .bind(p.five_minutes)
@@ -300,9 +308,11 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, 
         .fetch_one()
         .await?;
     let mut tx = pg.begin().await?;
+    if stale > 0 {
+        tracing::warn!(org = %org, buckets = stale, "late metric samples older than the repair horizon are left out of the rollups");
+    }
     if let Some(bucket) = late {
         let five_minutes = i64::from(bucket) * 1000;
-        anyhow::ensure!(five_minutes >= now - REPAIR_HORIZON_MS, "late metric bucket is older than 72 hours; verify raw coverage and explicitly rebuild rollups");
         let hour = floor(five_minutes, HOUR_MS);
         sqlx::query(
             "UPDATE metric_rollups SET done_until = LEAST(done_until, to_timestamp(\
@@ -510,7 +520,8 @@ mod tests {
         let other = format!("{org}-other");
         for id in [&org, &other] {
             sqlx::query("INSERT INTO orgs (id, name) VALUES ($1, $1)").bind(id).execute(&pg).await.unwrap();
-            sqlx::query("INSERT INTO metric_rollups (org_id, tier, done_until, arrivals_until) SELECT $1, tier, to_timestamp($2::double precision / 1000), to_timestamp($3::double precision / 1000) FROM (VALUES ('5m'), ('1h')) t(tier)")
+            sqlx::query("INSERT INTO metric_rollups (org_id, tier, done_until, arrivals_until) SELECT $1, tier, to_timestamp($2::double precision / 1000), to_timestamp($3::double precision / 1000) FROM (VALUES ('5m'), ('1h')) t(tier) \
+                 ON CONFLICT (org_id, tier) DO UPDATE SET done_until = EXCLUDED.done_until, arrivals_until = EXCLUDED.arrivals_until")
                 .bind(id).bind(sample_start + HOUR_MS).bind(floor(now, MINUTE_MS)).execute(&pg).await.unwrap();
         }
         let ch = live.client.clone().with_setting("param_oc_org", &org);
@@ -555,6 +566,40 @@ mod tests {
         for id in [&org, &other] {
             sqlx::query("DELETE FROM orgs WHERE id = $1").bind(id).execute(&pg).await.unwrap();
         }
+    }
+
+    /// A point arriving days after its bucket (CloudWatch's daily S3 metrics) rewinds the rollups
+    /// while its raw samples are surely kept; older ones are skipped instead of halting the org.
+    #[tokio::test]
+    async fn arrivals_past_the_repair_horizon_are_skipped_not_fatal() {
+        let Some(live) = crate::test_support::live_clickhouse().await else { return };
+        let Ok(url) = std::env::var("OC_TEST_POSTGRES_URL") else { return };
+        let pg = oc_store::postgres(&url, Duration::from_secs(5)).await.expect("postgres");
+        oc_store::migrate_postgres(&pg).await.expect("migrate");
+        let now = crate::routes::metrics::now_ms();
+        let org = format!("arrival-horizon-{}-{now}", std::process::id());
+        let done = floor(now, HOUR_MS) - HOUR_MS;
+        let cursor = floor(now, MINUTE_MS) - 10 * MINUTE_MS;
+        sqlx::query("INSERT INTO orgs (id, name) VALUES ($1, $1)").bind(&org).execute(&pg).await.unwrap();
+        sqlx::query("INSERT INTO metric_rollups (org_id, tier, done_until, arrivals_until) SELECT $1, tier, to_timestamp($2::double precision / 1000), to_timestamp($3::double precision / 1000) FROM (VALUES ('5m'), ('1h')) t(tier) \
+                 ON CONFLICT (org_id, tier) DO UPDATE SET done_until = EXCLUDED.done_until, arrivals_until = EXCLUDED.arrivals_until")
+            .bind(&org).bind(done).bind(cursor).execute(&pg).await.unwrap();
+        let ch = live.client.clone().with_setting("param_oc_org", &org);
+        let arrived = |bucket: i64| {
+            ch.query("INSERT INTO otel.metrics_arrivals (OrgId, ArrivalMinute, Bucket) VALUES ({oc_org:String}, toDateTime(intDiv(?, 1000)), toDateTime(intDiv(?, 1000)))")
+                .bind(cursor + 2 * MINUTE_MS).bind(bucket)
+        };
+        // Ten days late: its raw samples may already be gone, so it isn't re-rolled.
+        arrived(floor(now - 10 * 24 * HOUR_MS, FIVE_MINUTES_MS)).execute().await.unwrap();
+        let p = repair_arrivals(&pg, &ch, &org, now, LATE).await.expect("a stale arrival does not halt the org");
+        assert_eq!(p, Progress { five_minutes: done, hour: done });
+        // Three days late, as S3's daily metrics come: re-rolled.
+        let three_days = floor(now - 3 * 24 * HOUR_MS, FIVE_MINUTES_MS);
+        sqlx::query("UPDATE metric_rollups SET arrivals_until = to_timestamp($2::double precision / 1000) WHERE org_id = $1").bind(&org).bind(cursor).execute(&pg).await.unwrap();
+        arrived(three_days).execute().await.unwrap();
+        let p = repair_arrivals(&pg, &ch, &org, now, LATE).await.unwrap();
+        assert_eq!(p, Progress { five_minutes: three_days, hour: floor(three_days, HOUR_MS) });
+        sqlx::query("DELETE FROM orgs WHERE id = $1").bind(&org).execute(&pg).await.unwrap();
     }
 
     /// The job's rollups equal the same aggregation over the samples; re-rolling a bucket after a

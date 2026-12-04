@@ -291,9 +291,10 @@ The test uses the shipped Collector configuration. It does not stop or reuse the
 Metric replay also needs rollup repair. `otel.metrics_arrivals` records arrival minutes and event-time buckets
 for both scalar and distribution samples. The rollup worker scans settled arrival minutes, transactionally
 rewinds both tier frontiers for affected closed buckets, and then recalculates them from samples. Automatic
-repair is bounded to the last 72 hours (the default Kafka replay window), within the supported raw retention
-tiers (at least seven days). Older late data fails with a rebuild-required error: verify that the original raw
-samples still exist before replacing historical aggregates. Processing
+repair covers the last six days, a day inside the shortest raw retention tier (seven days), so the raw samples of
+a re-rolled bucket still exist; that takes in Kafka replays and CloudWatch's daily metrics (S3 sizes arrive days
+late). Older late data is left out of the rollups with a warning; it doesn't halt the organization's rollups
+(an S3 point three days late once stopped them for weeks). Processing
 time is separate from sender event time. Markers expire after 30 days; an arrival scan older than that fails
 closed with a rebuild-required error instead of silently advancing. The settling window is at least two minutes
 and the existing replica-delay guard applies. This is eventual correction after arrival, not transactional
