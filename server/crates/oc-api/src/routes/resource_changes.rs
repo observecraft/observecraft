@@ -266,7 +266,7 @@ pub(crate) fn classify(resource_type: &str, event: Event, fields: &[String], old
 struct ChangeRow<'a> {
     #[serde(rename = "OrgId")]
     org: &'a str,
-    #[serde(rename = "Detected")]
+    #[serde(rename = "Detected", serialize_with = "ch_time")]
     detected: i64,
     #[serde(rename = "ResourceId")]
     resource_id: &'a str,
@@ -306,6 +306,12 @@ struct ChangeRow<'a> {
     old_fields: String,
     #[serde(rename = "NewFields")]
     new_fields: String,
+}
+
+/// Epoch ms as ClickHouse's DateTime64(3) text: a JSON number would be read as seconds.
+fn ch_time<S: serde::Serializer>(ms: &i64, s: S) -> Result<S::Ok, S::Error> {
+    let t = chrono::DateTime::from_timestamp_millis(*ms).ok_or_else(|| serde::ser::Error::custom("timestamp out of range"))?;
+    s.collect_str(&t.format("%Y-%m-%d %H:%M:%S%.3f"))
 }
 
 /// A change row from the snapshot before (null: created) and after (null: deleted).
@@ -799,6 +805,14 @@ mod tests {
         let row = change_row("demo", 1, "uid-1", &Value::Null, &a).unwrap();
         assert_eq!((row.change_types.clone(), row.old_fields.as_str(), row.team.as_str()), (vec!["creation".to_string()], "", "checkout"));
         assert!(!row.changed_fields.is_empty());
+    }
+
+    /// ClickHouse reads a JSON number as seconds: epoch milliseconds became 9999-12-31, which
+    /// the 30-day TTL never removes and the page's time range never finds.
+    #[test]
+    fn change_rows_send_the_detection_time_as_a_timestamp() {
+        let row = change_row("demo", 1_796_380_000_123, "uid-1", &Value::Null, &deployment(3, "img:1", json!({}))).unwrap();
+        assert_eq!(serde_json::to_value(&row).unwrap()["Detected"], "2026-12-04 10:26:40.123");
     }
 
     fn change(id: &str, risk: &str, detected: i64, noise: bool) -> ResourceChange {

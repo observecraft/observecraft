@@ -142,6 +142,10 @@ const CH_MIGRATIONS: &[(&str, &str)] = &[
         "0023_synthetics_artifacts",
         include_str!("../../../migrations/clickhouse/0023_synthetics_artifacts.sql"),
     ),
+    (
+        "0024_resource_changes_detected",
+        include_str!("../../../migrations/clickhouse/0024_resource_changes_detected.sql"),
+    ),
 ];
 
 /// Migrations of the schema before 0001_schema (no org-first sort keys, no cluster support).
