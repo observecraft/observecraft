@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.30.0](https://github.com/observecraft/observecraft/compare/v0.29.0...v0.30.0) (2026-12-04)
+
+
+### Features
+
+* **vanta:** send security signals as security tasks, created by the install's sender address ([baa4b03](https://github.com/observecraft/observecraft/commit/baa4b03156594d347746e0a54984faf97015f9b3))
+
+
+### Bug fixes
+
+* **ci:** rebuild the image's runtime stage without the layer cache so apt-get upgrade picks up security fixes ([97fd266](https://github.com/observecraft/observecraft/commit/97fd266f915118bff61e45566024444eaad5dc9a))
+* **cloud-security:** name container images by repository and tag when the Agent sends bare tags ([601e2fb](https://github.com/observecraft/observecraft/commit/601e2fb868d6120c6429d82944d51879e056c97f))
+* **helm:** expire ClickHouse's system logs and keep text_log at information level ([0008861](https://github.com/observecraft/observecraft/commit/00088615985253ea89cae499dc30d4a85c33dd0f))
+* **infrastructure:** store resource changes' detection time as a timestamp, not epoch milliseconds ([c8fa0fb](https://github.com/observecraft/observecraft/commit/c8fa0fb0d0a65eaaf719c4153c63bc3446216158))
+* **integrations:** open the Vanta tile's own page instead of installing it ([9951e39](https://github.com/observecraft/observecraft/commit/9951e398347f45d93246623de11f2b3766b0ad74))
+* **metrics:** re-roll late samples up to six days and skip older ones instead of halting rollups ([54f4e6a](https://github.com/observecraft/observecraft/commit/54f4e6ab5e6228ace778178ac9327d9b2c8d69bf))
+* **vanta:** send the log index daily limit as int32 millions of events, a type Vanta accepts ([3c2a0f4](https://github.com/observecraft/observecraft/commit/3c2a0f49267c0d94c5ca781dd201a9d374e88fca))
+
+
+### Documentation
+
+* lead the README with Datadog compatibility, the website and a two-minute try ([e72f121](https://github.com/observecraft/observecraft/commit/e72f121b5ef709c139c525450cbdad55eed0ceb3))
+* show the log ingestion benchmark against ClickStack and VictoriaLogs in the README ([a69555f](https://github.com/observecraft/observecraft/commit/a69555f40bee729d24a027178bc95411f223e6ca))
+
 ## [0.29.0](https://github.com/observecraft/observecraft/compare/v0.28.0...v0.29.0) (2026-11-27)
 
 
