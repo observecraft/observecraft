@@ -30,7 +30,7 @@ aws-sdk-rds = "1"
 aws-sdk-waf = "1"
 aws-sdk-wafregional = "1"
 # GCP integration crawler: this install's Application Default Credentials (metadata server, workload identity, key file).
-gcp_auth = "0.12"
+gcp_auth = "0.13"
 aes-gcm = "0.11"
 anyhow.workspace = true
 argon2 = "0.6"
@@ -45,7 +45,7 @@ chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
 clickhouse.workspace = true
 data-encoding = "2"
 # Log pipelines: grok patterns use atomic groups and lookarounds, which `regex` lacks.
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 # AI Guard's evaluator and sensitive data scanners (linear-time matching on untrusted prompts).
 regex = "1"
 # Archive search and cloud bills over Parquet and CSV files. By default linked against DuckDB's prebuilt shared
@@ -86,7 +86,7 @@ rmp-serde = "1.3"
 # Synthetic SSL tests: the handshake and the server's certificate chain (the rustls reqwest uses).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # S3 request signing (sans-IO; requests are sent with reqwest).
-rusty-s3 = "0.11"
+rusty-s3 = "0.12"
 samael = { version = "0.0.22", features = ["xmlsec"] }
 serde.workspace = true
 serde_bytes = "0.11"
