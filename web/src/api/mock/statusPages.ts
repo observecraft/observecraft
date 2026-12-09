@@ -1,8 +1,11 @@
 // In-browser status pages for mock mode (Incident Response → Status Pages). State lives in memory for
 // the session; validation and statuses follow the server (routes/status_pages.rs).
-import { checkLogoUrl, checkSlug, currentComponents, overallStatus, UPTIME_DAYS } from '../statusPages/status';
+import { checkLogoUrl, checkSlug, currentComponents, monitorImpact, overallStatus, UPTIME_DAYS } from '../statusPages/status';
 import type {
+  ComponentMonitor,
   ComponentStatus,
+  FollowingComponent,
+  HistorySegment,
   NoticeImpact,
   NoticeInput,
   NoticeStatus,
@@ -18,6 +21,7 @@ import type {
 } from '../statusPages/types';
 import { mockMe } from './identity';
 import { getIncident } from './incidents';
+import { getMonitor, monitorHistory, searchMonitors } from './monitors';
 
 const MAX_PAGES = 100;
 const MAX_COMPONENTS = 100;
@@ -25,6 +29,7 @@ const MAX_NAME_CHARS = 100;
 const MAX_DESCRIPTION_CHARS = 1000;
 const MAX_TITLE_CHARS = 200;
 const MAX_MESSAGE_CHARS = 10_000;
+const MAX_COMPONENT_MONITORS = 20;
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -39,6 +44,10 @@ interface Component {
   group: string | null;
   status: ComponentStatus;
   createdAt: number | null;
+  monitors: number[];
+  alertImpact: ComponentStatus;
+  /** Where a prefill started the monitors' history (the server replays the monitors; the mock pretends). */
+  prefilledFrom?: number | null;
 }
 
 interface Page {
@@ -51,6 +60,7 @@ interface Page {
   emailSubscriptions: boolean;
   slackSubscriptions: boolean;
   visualization: StatusPageVisualization;
+  autoNotice: boolean;
   components: Component[];
   notices: StatusPageNotice[];
   createdBy: string | null;
@@ -68,7 +78,21 @@ function db(): { pages: Page[]; seq: number } {
   if (state) return state;
   const now = Date.now();
   const s = { pages: [] as Page[], seq: 1 };
-  const component = (name: string, group: string | null, status: ComponentStatus = 'operational'): Component => ({ id: componentId(), name, group, status, createdAt: null });
+  const component = (name: string, group: string | null, status: ComponentStatus = 'operational'): Component => ({
+    id: componentId(),
+    name,
+    group,
+    status,
+    createdAt: null,
+    monitors: [],
+    alertImpact: 'major_outage',
+  });
+  // Components that follow the monitors mock's monitors (by name).
+  const follow = (c: Component, monitorName: string, alertImpact: ComponentStatus) => {
+    const found = searchMonitors({ query: monitorName, statuses: [], muted: [], priorities: [], types: [], drafts: [], recipients: [], creators: [], teams: [], limit: 10, offset: 0, sort: null });
+    const m = found.monitors.find((x) => x.name === monitorName);
+    if (m) Object.assign(c, { monitors: [m.id], alertImpact });
+  };
   const notice = (title: string, incidentId: number | null, steps: [number, NoticeStatus, string, NoticeImpact[]][]): StatusPageNotice => {
     const updates: NoticeUpdate[] = steps.map(([at, status, message, impacts]) => ({ id: s.seq++, status, message, impacts, createdBy: 'Priya Shah', createdAt: at })).reverse();
     const last = updates[0];
@@ -92,6 +116,8 @@ function db(): { pages: Page[]; seq: number } {
   const invoices = component('Invoices', 'Billing');
   const api = component('Public API', null);
   const inventory = component('Inventory sync', null);
+  follow(checkout, 'Storefront API p95 latency above SLO', 'degraded_performance');
+  follow(billing, 'Billing hosts are running hot', 'partial_outage');
   const hit = (c: Component, impact: ComponentStatus): NoticeImpact => ({ componentId: c.id, impact });
   const ago = (days: number, hours = 0) => now - days * DAY - hours * HOUR;
   s.pages.push({
@@ -104,6 +130,7 @@ function db(): { pages: Page[]; seq: number } {
     emailSubscriptions: true,
     slackSubscriptions: true,
     visualization: 'bars_and_uptime',
+    autoNotice: false,
     components: [storefront, checkout, search, billing, invoices, api, inventory],
     notices: [
       notice('Inventory counts are updating slowly', null, [
@@ -146,6 +173,7 @@ function db(): { pages: Page[]; seq: number } {
     emailSubscriptions: false,
     slackSubscriptions: false,
     visualization: 'bars_and_uptime',
+    autoNotice: true,
     components: [gateway, orders, catalog, billingSvc, queue],
     notices: [
       notice('Elevated latency on catalog-service', null, [
@@ -176,9 +204,36 @@ function required(value: string, what: string, max: number): string {
 /** Recent notices: open ones and those resolved in the last 60 days. */
 const recent = (p: Page) => p.notices.filter((n) => n.resolvedAt == null || n.resolvedAt > Date.now() - UPTIME_DAYS * DAY).sort((a, b) => b.startedAt - a.startedAt);
 
+/** A monitor of the monitors mock, or null when it doesn't exist. */
+function monitor(id: number) {
+  try {
+    return getMonitor(id);
+  } catch {
+    return null;
+  }
+}
+
+/** A component's monitors, their degraded and outage periods over the bars' days and since when they have history. */
+function withMonitors(c: Component): Omit<StatusPageDetail['components'][number], 'currentStatus'> {
+  const now = Date.now();
+  const linked = c.monitors.flatMap((id) => {
+    const m = monitor(id);
+    return m ? [m] : [];
+  });
+  const monitors: ComponentMonitor[] = linked.map((m) => ({ id: m.id, name: m.name, status: m.status }));
+  const history: HistorySegment[] = linked.flatMap((m) =>
+    monitorHistory(m.id, { from: now - UPTIME_DAYS * DAY, to: now })
+      .segments.map((s) => ({ from: s.from, to: s.to, impact: monitorImpact(s.status, c.alertImpact) }))
+      .filter((s) => s.impact !== 'operational'),
+  );
+  const starts = [...linked.map((m) => m.createdAt), ...(linked.length && c.prefilledFrom != null ? [c.prefilledFrom] : [])];
+  const { prefilledFrom: _, monitors: __, ...rest } = c;
+  return { ...rest, monitors, history, historySince: starts.length ? Math.min(...starts) : null };
+}
+
 function detail(p: Page): StatusPageDetail {
   const notices = recent(p).map((n) => ({ ...n, updates: [...n.updates] }));
-  const components = currentComponents(p.components, notices);
+  const components = currentComponents(p.components.map(withMonitors), notices);
   const { components: _, notices: __, ...fields } = p;
   return { ...fields, components, overallStatus: overallStatus(components), notices };
 }
@@ -196,6 +251,8 @@ function checkPage(input: StatusPageInput, existing: Component[], self?: string)
   if (logoError) fail(logoError);
   const list = input.components ?? [];
   if (list.length > MAX_COMPONENTS) fail(`A status page has at most ${MAX_COMPONENTS} components`);
+  const prefillDays = input.prefillDays ?? 0;
+  if (prefillDays > UPTIME_DAYS) fail(`History can be filled for at most ${UPTIME_DAYS} days`);
   const names = new Set<string>();
   const ids = new Set<string>();
   const components = list.map((c): Component => {
@@ -204,7 +261,17 @@ function checkPage(input: StatusPageInput, existing: Component[], self?: string)
     names.add(n.toLowerCase());
     const id = c.id && existing.some((e) => e.id === c.id) && !ids.has(c.id) ? c.id : componentId();
     ids.add(id);
-    return { id, name: n, group: c.group?.trim() || null, status: c.status ?? 'operational', createdAt: existing.find((e) => e.id === id)?.createdAt ?? Date.now() };
+    const monitors = [...new Set(c.monitors ?? [])];
+    if (monitors.length > MAX_COMPONENT_MONITORS) fail(`A component follows at most ${MAX_COMPONENT_MONITORS} monitors`);
+    for (const m of monitors) {
+      const found = monitor(m) ?? fail(`Monitor ${m} doesn't exist`);
+      if (found.draft) fail(`Monitor '${found.name}' is a draft: publish it before linking it to a status page`);
+    }
+    const alertImpact = c.alertImpact ?? 'major_outage';
+    if (alertImpact === 'operational') fail(`A monitor's alert must make '${n}' degraded, partially or majorly out`);
+    const before = existing.find((e) => e.id === id);
+    const prefilledFrom = prefillDays > 0 ? Math.min(Date.now() - prefillDays * DAY, before?.prefilledFrom ?? Infinity) : (before?.prefilledFrom ?? null);
+    return { id, name: n, group: c.group?.trim() || null, status: c.status ?? 'operational', createdAt: before?.createdAt ?? Date.now(), monitors, alertImpact, prefilledFrom };
   });
   return {
     name,
@@ -215,6 +282,7 @@ function checkPage(input: StatusPageInput, existing: Component[], self?: string)
     emailSubscriptions: input.emailSubscriptions ?? false,
     slackSubscriptions: input.slackSubscriptions ?? false,
     visualization: input.visualization ?? 'bars_and_uptime',
+    autoNotice: input.autoNotice ?? false,
     components,
   };
 }
@@ -338,9 +406,16 @@ export async function getPublicStatusPage(slug: string): Promise<PublicStatusPag
     emailSubscriptions: d.emailSubscriptions,
     slackSubscriptions: d.slackSubscriptions,
     visualization: d.visualization,
-    components: d.components,
+    components: d.components.map((c) => ({ ...c, monitors: [] })),
     overallStatus: d.overallStatus,
     notices: d.notices.map((n) => ({ ...n, incidentId: null, createdBy: null, updates: n.updates.map((u) => ({ ...u, createdBy: null })) })),
     updatedAt: d.updatedAt,
   };
+}
+
+/** The components following a monitor, on every page. */
+export async function monitorStatusPageComponents(monitorId: number): Promise<FollowingComponent[]> {
+  return db().pages.flatMap((p) =>
+    p.components.filter((c) => c.monitors.includes(monitorId)).map((c) => ({ pageId: p.id, pageName: p.name, componentId: c.id, componentName: c.name, alertImpact: c.alertImpact })),
+  );
 }
