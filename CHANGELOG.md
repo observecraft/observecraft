@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.31.0](https://github.com/observecraft/observecraft/compare/v0.30.0...v0.31.0) (2026-12-09)
+
+
+### Features
+
+* **status-pages:** components follow monitors, with history filled from their data ([3e0f02c](https://github.com/observecraft/observecraft/commit/3e0f02cfff12006cf9c0fe17c49b0715433b6f6c))
+* **status-pages:** link monitors to components in the editor and show their history ([03c6531](https://github.com/observecraft/observecraft/commit/03c6531ca101c832d589b56170295d00dff36713))
+* **status-pages:** monitors linked to components declare incidents ([fa94c29](https://github.com/observecraft/observecraft/commit/fa94c2981c8271c569d0f68adbca34b10cb3f7b5))
+
+
+### Bug fixes
+
+* **kubernetes:** read the Datadog Agent's events without a ? in the query ([25de718](https://github.com/observecraft/observecraft/commit/25de7185856f0eec848977ad0d402162b65cd643))
+* **kubernetes:** show the Datadog Agent's Kubernetes events in the resource panel ([fa94eaf](https://github.com/observecraft/observecraft/commit/fa94eafbec089dd03ee3bb5516810fe8296946bc))
+* **logs:** give logs their Datadog Agent host's tags, as Datadog does ([a9e6928](https://github.com/observecraft/observecraft/commit/a9e6928c5c7499d94831a68826d28c395faafe17))
+* **logs:** show the facets of a busy org while the explorer is live ([7b918fc](https://github.com/observecraft/observecraft/commit/7b918fc8010fbab3a3c3d4d9103031c73ebc4bc4))
+
+
+### Dependencies
+
+* bump the actions group across 1 directory with 8 updates ([31751c3](https://github.com/observecraft/observecraft/commit/31751c3e87be1de84be14393a77198d4fbd1b8af))
+
 ## [0.30.0](https://github.com/observecraft/observecraft/compare/v0.29.0...v0.30.0) (2026-12-04)
 
 
