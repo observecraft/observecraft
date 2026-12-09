@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
+use super::monitor_engine::MonitorStatus;
 use crate::auth::{AuthContext, Writer};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 const MAX_PAGES: i64 = 100;
 const MAX_COMPONENTS: usize = 100;
+const MAX_COMPONENT_MONITORS: usize = 20;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_SLUG_CHARS: usize = 64;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
@@ -125,6 +127,20 @@ struct StoredComponent {
     /// When the component was added (epoch ms); its uptime bars start there. Absent on older pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<i64>,
+    /// Monitors whose state the component follows; none for a component set by hand only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    monitors: Vec<i64>,
+    /// What an alert of one of its monitors makes the component (a warning makes it degraded).
+    #[serde(default = "major_outage", skip_serializing_if = "is_major_outage")]
+    alert_impact: ComponentStatus,
+}
+
+fn major_outage() -> ComponentStatus {
+    ComponentStatus::MajorOutage
+}
+
+fn is_major_outage(s: &ComponentStatus) -> bool {
+    *s == ComponentStatus::MajorOutage
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -139,6 +155,13 @@ pub struct StatusPageComponentInput {
     pub group: Option<String>,
     #[serde(default = "operational")]
     pub status: ComponentStatus,
+    /// Monitors (ids) the component follows: an alert makes it `alertImpact`, a warning degraded, and an alert
+    /// declares an incident.
+    #[serde(default)]
+    pub monitors: Vec<i64>,
+    /// Degraded performance, partial outage or major outage (the default).
+    #[serde(default = "major_outage")]
+    pub alert_impact: ComponentStatus,
 }
 
 fn operational() -> ComponentStatus {
@@ -153,10 +176,56 @@ pub struct StatusPageComponent {
     pub group: Option<String>,
     /// The status set on the page.
     pub status: ComponentStatus,
-    /// The worst of `status` and the impacts of the open notices.
+    /// The worst of `status`, the impacts of the open notices and the state of its monitors.
     pub current_status: ComponentStatus,
     /// When the component was added (epoch ms), if known: days before it have no uptime data.
     pub created_at: Option<i64>,
+    /// The monitors it follows (none on the public page).
+    pub monitors: Vec<ComponentMonitor>,
+    pub alert_impact: ComponentStatus,
+    /// Its monitors' degraded and outage periods over the uptime bars' days, oldest first.
+    pub history: Vec<HistorySegment>,
+    /// Since when its monitors have history (epoch ms), if earlier than the component: the bars start there.
+    pub history_since: Option<i64>,
+}
+
+/// A monitor a component follows.
+#[derive(Serialize, ToSchema, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentMonitor {
+    pub id: i64,
+    pub name: String,
+    pub status: MonitorStatus,
+}
+
+/// A period the component's monitors made it degraded or out (epoch ms).
+#[derive(Serialize, ToSchema, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySegment {
+    pub from: i64,
+    pub to: i64,
+    pub impact: ComponentStatus,
+}
+
+/// A monitor linked to components, as the status computations need it.
+#[derive(Clone, Debug)]
+struct LinkedMonitor {
+    name: String,
+    status: MonitorStatus,
+    draft: bool,
+    /// Each group's status over time: `(since, status)` steps, the first since `i64::MIN`.
+    groups: Vec<Vec<(i64, MonitorStatus)>>,
+    /// Its earliest history (epoch ms): its first transition or its creation.
+    since: Option<i64>,
+}
+
+/// A monitor transition (`monitor_events`).
+#[derive(Clone, Debug)]
+struct MonitorTransition {
+    group: String,
+    at: i64,
+    from: MonitorStatus,
+    to: MonitorStatus,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq)]
@@ -232,6 +301,8 @@ pub struct StatusPageDetail {
     pub visualization: StatusPageVisualization,
     pub components: Vec<StatusPageComponent>,
     pub overall_status: ComponentStatus,
+    /// An incident a linked monitor declares also opens a notice on this page.
+    pub auto_notice: bool,
     /// Open notices and those resolved in the last 60 days, newest first.
     pub notices: Vec<StatusPageNotice>,
     pub created_by: Option<String>,
@@ -283,6 +354,13 @@ pub struct StatusPageInput {
     /// In display order.
     #[serde(default)]
     pub components: Vec<StatusPageComponentInput>,
+    /// An incident a linked monitor declares also opens an `investigating` notice on this page.
+    #[serde(default)]
+    pub auto_notice: bool,
+    /// Fill this many days (at most 60) of history of linked monitors that are younger, by replaying them over
+    /// their data, so a new page shows its past; not stored.
+    #[serde(default)]
+    pub prefill_days: u16,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -318,9 +396,58 @@ fn worst(statuses: impl IntoIterator<Item = ComponentStatus>) -> ComponentStatus
     statuses.into_iter().max().unwrap_or(ComponentStatus::Operational)
 }
 
-/// Components with their current status: the worst of the one set and the open notices' impacts.
-/// `open` holds the impacts of every open notice.
-fn current_components(components: &[StoredComponent], open: &[&[NoticeImpact]]) -> Vec<StatusPageComponent> {
+/// What a monitor's state makes a component that follows it.
+fn monitor_impact(status: MonitorStatus, alert_impact: ComponentStatus) -> ComponentStatus {
+    match status {
+        MonitorStatus::Alert => alert_impact,
+        MonitorStatus::Warn => ComponentStatus::DegradedPerformance,
+        MonitorStatus::Ok | MonitorStatus::NoData => ComponentStatus::Operational,
+    }
+}
+
+/// Each group's `(since, status)` steps from its transitions (oldest first) and current status: a group starts in
+/// the state its first transition left (else its current one).
+fn group_steps(transitions: &[MonitorTransition], current: &[(String, MonitorStatus)]) -> Vec<Vec<(i64, MonitorStatus)>> {
+    let mut keys: Vec<&str> = Vec::new();
+    for k in transitions.iter().map(|t| t.group.as_str()).chain(current.iter().map(|(g, _)| g.as_str())) {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys.into_iter()
+        .map(|key| {
+            let mine: Vec<&MonitorTransition> = transitions.iter().filter(|t| t.group == key).collect();
+            let initial = mine.first().map(|t| t.from).or_else(|| current.iter().find(|(g, _)| g == key).map(|(_, s)| *s)).unwrap_or(MonitorStatus::Ok);
+            std::iter::once((i64::MIN, initial)).chain(mine.iter().map(|t| (t.at, t.to))).collect()
+        })
+        .collect()
+}
+
+/// The periods in `[from, to)` the groups (of every monitor of a component) made it degraded or out: at each
+/// moment the worst of them, adjacent periods of the same impact merged.
+fn component_history(groups: &[Vec<(i64, MonitorStatus)>], alert_impact: ComponentStatus, from: i64, to: i64) -> Vec<HistorySegment> {
+    let mut cuts: Vec<i64> = groups.iter().flatten().map(|(at, _)| *at).filter(|at| *at > from && *at < to).collect();
+    cuts.extend([from, to]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let status_at = |steps: &[(i64, MonitorStatus)], t: i64| steps.iter().take_while(|(at, _)| *at <= t).last().map(|(_, s)| *s).unwrap_or(MonitorStatus::Ok);
+    let mut out: Vec<HistorySegment> = Vec::new();
+    for w in cuts.windows(2) {
+        let impact = worst(groups.iter().map(|g| monitor_impact(status_at(g, w[0]), alert_impact)));
+        if impact == ComponentStatus::Operational {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.to == w[0] && last.impact == impact => last.to = w[1],
+            _ => out.push(HistorySegment { from: w[0], to: w[1], impact }),
+        }
+    }
+    out
+}
+
+/// Components with their current status: the worst of the one set, the open notices' impacts (`open` holds the
+/// impacts of every open notice) and the state of their monitors, and their monitors' history over `range`.
+fn current_components(components: &[StoredComponent], open: &[&[NoticeImpact]], monitors: &HashMap<i64, LinkedMonitor>, range: (i64, i64)) -> Vec<StatusPageComponent> {
     let mut impacts: HashMap<&str, ComponentStatus> = HashMap::new();
     for i in open.iter().flat_map(|n| n.iter()) {
         let e = impacts.entry(i.component_id.as_str()).or_insert(ComponentStatus::Operational);
@@ -328,15 +455,30 @@ fn current_components(components: &[StoredComponent], open: &[&[NoticeImpact]]) 
     }
     components
         .iter()
-        .map(|c| StatusPageComponent {
-            id: c.id.clone(),
-            name: c.name.clone(),
-            group: c.group.clone(),
-            status: c.status,
-            current_status: worst([c.status, impacts.get(c.id.as_str()).copied().unwrap_or(ComponentStatus::Operational)]),
-            created_at: c.created_at,
+        .map(|c| {
+            // A deleted monitor no longer counts.
+            let linked: Vec<(i64, &LinkedMonitor)> = c.monitors.iter().filter_map(|id| monitors.get(id).map(|m| (*id, m))).collect();
+            let from_monitors = worst(linked.iter().map(|(_, m)| monitor_impact(m.status, c.alert_impact)));
+            let groups: Vec<Vec<(i64, MonitorStatus)>> = linked.iter().flat_map(|(_, m)| m.groups.iter().cloned()).collect();
+            StatusPageComponent {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                group: c.group.clone(),
+                status: c.status,
+                current_status: worst([c.status, impacts.get(c.id.as_str()).copied().unwrap_or(ComponentStatus::Operational), from_monitors]),
+                created_at: c.created_at,
+                monitors: linked.iter().map(|(id, m)| ComponentMonitor { id: *id, name: m.name.clone(), status: m.status }).collect(),
+                alert_impact: c.alert_impact,
+                history: component_history(&groups, c.alert_impact, range.0, range.1),
+                history_since: linked.iter().filter_map(|(_, m)| m.since).min(),
+            }
         })
         .collect()
+}
+
+/// Components as the public page shows them: their status and history, not the monitors behind them.
+fn public_components(components: Vec<StatusPageComponent>) -> Vec<StatusPageComponent> {
+    components.into_iter().map(|c| StatusPageComponent { monitors: Vec::new(), ..c }).collect()
 }
 
 // ================================================================ validation
@@ -375,7 +517,7 @@ fn new_component_id() -> String {
 /// Checks the page's fields and turns its components into stored ones: names trimmed and unique,
 /// ids (and creation times) of components in `existing` kept, every other component given a new id
 /// and `now` (epoch ms) as its creation time.
-fn check_page(input: &mut StatusPageInput, existing: &[StoredComponent], now: i64) -> Result<Vec<StoredComponent>, String> {
+fn check_page(input: &mut StatusPageInput, existing: &[StoredComponent], now: i64, monitors: &HashMap<i64, LinkedMonitor>) -> Result<Vec<StoredComponent>, String> {
     input.name = required(&input.name, "The name", MAX_NAME_CHARS)?;
     input.slug = input.slug.trim().to_string();
     check_slug(&input.slug)?;
@@ -395,6 +537,9 @@ fn check_page(input: &mut StatusPageInput, existing: &[StoredComponent], now: i6
     if input.components.len() > MAX_COMPONENTS {
         return Err(format!("A status page has at most {MAX_COMPONENTS} components"));
     }
+    if i32::from(input.prefill_days) > HISTORY_DAYS {
+        return Err(format!("History can be filled for at most {HISTORY_DAYS} days"));
+    }
     let known: HashMap<&str, Option<i64>> = existing.iter().map(|c| (c.id.as_str(), c.created_at)).collect();
     let mut names = HashSet::new();
     let mut ids = HashSet::new();
@@ -413,7 +558,26 @@ fn check_page(input: &mut StatusPageInput, existing: &[StoredComponent], now: i6
             _ => (new_component_id(), Some(now)),
         };
         ids.insert(id.clone());
-        out.push(StoredComponent { id, name, group, status: c.status, created_at });
+        let mut linked: Vec<i64> = Vec::new();
+        for m in &c.monitors {
+            if !linked.contains(m) {
+                linked.push(*m);
+            }
+        }
+        if linked.len() > MAX_COMPONENT_MONITORS {
+            return Err(format!("A component follows at most {MAX_COMPONENT_MONITORS} monitors"));
+        }
+        for m in &linked {
+            match monitors.get(m) {
+                None => return Err(format!("Monitor {m} doesn't exist")),
+                Some(l) if l.draft => return Err(format!("Monitor '{}' is a draft: publish it before linking it to a status page", l.name)),
+                Some(_) => {}
+            }
+        }
+        if c.alert_impact == ComponentStatus::Operational {
+            return Err(format!("A monitor's alert must make '{name}' degraded, partially or majorly out"));
+        }
+        out.push(StoredComponent { id, name, group, status: c.status, created_at, monitors: linked, alert_impact: c.alert_impact });
     }
     Ok(out)
 }
@@ -462,6 +626,7 @@ struct PageRow {
     slack_subscriptions: bool,
     visualization: String,
     components: Value,
+    auto_notice: bool,
     created_by: Option<String>,
     updated_by: Option<String>,
     created_at: i64,
@@ -522,7 +687,7 @@ fn ms(column: &str) -> String {
 
 fn page_select() -> String {
     format!(
-        "SELECT p.id::text AS id, p.name, p.slug, p.visibility, p.description, p.logo_url, p.email_subscriptions, p.slack_subscriptions, p.visualization, p.components, c.name AS created_by, u.name AS updated_by, \
+        "SELECT p.id::text AS id, p.name, p.slug, p.visibility, p.description, p.logo_url, p.email_subscriptions, p.slack_subscriptions, p.visualization, p.components, p.auto_notice, c.name AS created_by, u.name AS updated_by, \
          {} AS created_at, {} AS updated_at FROM status_pages p LEFT JOIN users c ON c.id = p.created_by LEFT JOIN users u ON u.id = p.updated_by",
         ms("p.created_at"),
         ms("p.updated_at")
@@ -591,9 +756,90 @@ async fn notices(st: &AppState, org: &str, page_id: &str) -> Result<Vec<StatusPa
         .collect())
 }
 
-fn detail(page: PageRow, notices: Vec<StatusPageNotice>) -> StatusPageDetail {
+/// The uptime bars' days: from midnight UTC `HISTORY_DAYS - 1` days ago to now.
+fn history_range(now: i64) -> (i64, i64) {
+    const DAY: i64 = 86_400_000;
+    (now.div_euclid(DAY) * DAY - (HISTORY_DAYS as i64 - 1) * DAY, now)
+}
+
+/// The monitors of `org` among `ids`, with their groups' steps since `from` (epoch ms).
+async fn linked_monitors(st: &AppState, org: &str, ids: &[i64], from: i64) -> Result<HashMap<i64, LinkedMonitor>, ApiError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String, String, bool, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, name, status, draft, {} FROM monitors WHERE org_id = $1 AND id = ANY($2)",
+        ms("created_at")
+    )))
+    .bind(org)
+    .bind(ids)
+    .fetch_all(&st.postgres)
+    .await?;
+    // Only the org's monitors from here on.
+    let ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let current: Vec<(i64, String, String)> = sqlx::query_as("SELECT monitor_id, group_key, status FROM monitor_groups WHERE monitor_id = ANY($1)").bind(&ids).fetch_all(&st.postgres).await?;
+    let events: Vec<(i64, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT monitor_id, group_key, from_status, to_status, {} FROM monitor_events WHERE monitor_id = ANY($1) AND created_at >= to_timestamp($2) ORDER BY created_at, id LIMIT 50000",
+        ms("created_at")
+    )))
+    .bind(&ids)
+    .bind(from as f64 / 1000.0)
+    .fetch_all(&st.postgres)
+    .await?;
+    let first: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT monitor_id, {} FROM monitor_events WHERE monitor_id = ANY($1) GROUP BY monitor_id", ms("min(created_at)"))))
+        .bind(&ids)
+        .fetch_all(&st.postgres)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, status, draft, created_at)| {
+            let transitions: Vec<MonitorTransition> = events
+                .iter()
+                .filter(|e| e.0 == id)
+                .map(|e| MonitorTransition { group: e.1.clone(), from: MonitorStatus::parse(&e.2), to: MonitorStatus::parse(&e.3), at: e.4 })
+                .collect();
+            let now: Vec<(String, MonitorStatus)> = current.iter().filter(|g| g.0 == id).map(|g| (g.1.clone(), MonitorStatus::parse(&g.2))).collect();
+            let since = first.iter().find(|f| f.0 == id).map_or(created_at, |f| f.1.min(created_at));
+            (id, LinkedMonitor { name, status: MonitorStatus::parse(&status), draft, groups: group_steps(&transitions, &now), since: Some(since) })
+        })
+        .collect())
+}
+
+/// Fills `days` of history of the page's monitors that are younger, in the background: replaying a monitor over
+/// weeks of data takes longer than a request should.
+fn prefill(st: &AppState, org: &str, components: &[StoredComponent], days: u16) {
+    if days == 0 {
+        return;
+    }
+    let (st, org, ids) = (st.clone(), org.to_string(), monitor_ids(components));
+    let from = now_ms() - i64::from(days) * 86_400_000;
+    tokio::spawn(async move {
+        for id in ids {
+            match super::monitors::replay_before(&st, &org, id, from).await {
+                Ok(n) => tracing::info!(org = %org, monitor = id, transitions = n, "status page history filled from the monitor's data"),
+                Err(e) => tracing::warn!(org = %org, monitor = id, error = %e, "filling a status page's history from a monitor failed"),
+            }
+        }
+    });
+}
+
+fn input_monitor_ids(input: &StatusPageInput) -> Vec<i64> {
+    let mut ids: Vec<i64> = input.components.iter().flat_map(|c| c.monitors.iter().copied()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn monitor_ids<'a>(components: impl IntoIterator<Item = &'a StoredComponent>) -> Vec<i64> {
+    let mut ids: Vec<i64> = components.into_iter().flat_map(|c| c.monitors.iter().copied()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn detail(page: PageRow, notices: Vec<StatusPageNotice>, monitors: &HashMap<i64, LinkedMonitor>, range: (i64, i64)) -> StatusPageDetail {
     let open: Vec<&[NoticeImpact]> = notices.iter().filter(|n| n.resolved_at.is_none()).map(|n| n.impacts.as_slice()).collect();
-    let components = current_components(&stored_components(page.components), &open);
+    let components = current_components(&stored_components(page.components), &open, monitors, range);
     StatusPageDetail {
         overall_status: worst(components.iter().map(|c| c.current_status)),
         components,
@@ -607,6 +853,7 @@ fn detail(page: PageRow, notices: Vec<StatusPageNotice>) -> StatusPageDetail {
         email_subscriptions: page.email_subscriptions,
         slack_subscriptions: page.slack_subscriptions,
         visualization: visualization(&page.visualization),
+        auto_notice: page.auto_notice,
         created_by: page.created_by,
         updated_by: page.updated_by,
         created_at: page.created_at,
@@ -617,7 +864,9 @@ fn detail(page: PageRow, notices: Vec<StatusPageNotice>) -> StatusPageDetail {
 async fn load(st: &AppState, org: &str, id: &str) -> Result<StatusPageDetail, ApiError> {
     let page = page_row(st, org, id).await?;
     let notices = notices(st, org, &page.id).await?;
-    Ok(detail(page, notices))
+    let range = history_range(now_ms());
+    let monitors = linked_monitors(st, org, &monitor_ids(&stored_components(page.components.clone())), range.0).await?;
+    Ok(detail(page, notices, &monitors, range))
 }
 
 /// The detail as `/status/<slug>` shows it: authors and incident links left out.
@@ -636,7 +885,7 @@ fn public(d: StatusPageDetail) -> PublicStatusPage {
         email_subscriptions: d.email_subscriptions,
         slack_subscriptions: d.slack_subscriptions,
         visualization: d.visualization,
-        components: d.components,
+        components: public_components(d.components),
         overall_status: d.overall_status,
         notices,
         updated_at: d.updated_at,
@@ -676,13 +925,17 @@ pub async fn list(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<Vec
     for (page, i) in open {
         by_page.entry(page).or_default().push(impacts(i));
     }
+    // Current statuses only: no history needed.
+    let now = now_ms();
+    let all: Vec<StoredComponent> = pages.iter().flat_map(|p| stored_components(p.components.clone())).collect();
+    let monitors = linked_monitors(&st, &ctx.org_id, &monitor_ids(&all), now).await?;
     Ok(Json(
         pages
             .into_iter()
             .map(|p| {
                 let notices = by_page.remove(&p.id).unwrap_or_default();
                 let open: Vec<&[NoticeImpact]> = notices.iter().map(Vec::as_slice).collect();
-                let components = current_components(&stored_components(p.components), &open);
+                let components = current_components(&stored_components(p.components), &open, &monitors, (now, now));
                 StatusPageSummary {
                     component_count: components.len() as i64,
                     overall_status: worst(components.iter().map(|c| c.current_status)),
@@ -702,14 +955,15 @@ pub async fn list(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<Vec
 #[utoipa::path(post, path = "/api/v1/status-pages", operation_id = "create_status_page", request_body = StatusPageInput,
     responses((status = 200, body = StatusPageDetail), (status = 400, body = crate::error::ErrorBody)), tag = "incidents")]
 pub async fn create(State(st): State<AppState>, Writer(ctx): Writer, Json(mut input): Json<StatusPageInput>) -> ApiResult<StatusPageDetail> {
-    let components = check_page(&mut input, &[], now_ms()).map_err(ApiError::BadRequest)?;
+    let monitors = linked_monitors(&st, &ctx.org_id, &input_monitor_ids(&input), now_ms()).await?;
+    let components = check_page(&mut input, &[], now_ms(), &monitors).map_err(ApiError::BadRequest)?;
     let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM status_pages WHERE org_id = $1").bind(&ctx.org_id).fetch_one(&st.postgres).await?;
     if count >= MAX_PAGES {
         return Err(ApiError::BadRequest(format!("An organization can have at most {MAX_PAGES} status pages")));
     }
     let (id,): (String,) = sqlx::query_as(
-        "INSERT INTO status_pages (org_id, name, slug, visibility, description, components, created_by, updated_by, logo_url, email_subscriptions, slack_subscriptions, visualization) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $7::uuid, $8, $9, $10, $11) RETURNING id::text",
+        "INSERT INTO status_pages (org_id, name, slug, visibility, description, components, created_by, updated_by, logo_url, email_subscriptions, slack_subscriptions, visualization, auto_notice) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $7::uuid, $8, $9, $10, $11, $12) RETURNING id::text",
     )
     .bind(&ctx.org_id)
     .bind(&input.name)
@@ -722,9 +976,11 @@ pub async fn create(State(st): State<AppState>, Writer(ctx): Writer, Json(mut in
     .bind(input.email_subscriptions)
     .bind(input.slack_subscriptions)
     .bind(input.visualization.as_str())
+    .bind(input.auto_notice)
     .fetch_one(&st.postgres)
     .await
     .map_err(|e| slug_taken(e, &input.slug))?;
+    prefill(&st, &ctx.org_id, &components, input.prefill_days);
     ctx.audit(&st, "status_page.created", &input.slug, &format!("{} ({}, {} components)", input.name, input.visibility.as_str(), components.len())).await;
     Ok(Json(load(&st, &ctx.org_id, &id).await?))
 }
@@ -742,10 +998,11 @@ pub async fn get_one(State(st): State<AppState>, ctx: AuthContext, Path(id): Pat
 pub async fn update(State(st): State<AppState>, Writer(ctx): Writer, Path(id): Path<String>, Json(mut input): Json<StatusPageInput>) -> ApiResult<StatusPageDetail> {
     let mut tx = st.postgres.begin().await?;
     let existing = lock_components(&mut tx, &ctx.org_id, &id).await?;
-    let components = check_page(&mut input, &existing, now_ms()).map_err(ApiError::BadRequest)?;
+    let monitors = linked_monitors(&st, &ctx.org_id, &input_monitor_ids(&input), now_ms()).await?;
+    let components = check_page(&mut input, &existing, now_ms(), &monitors).map_err(ApiError::BadRequest)?;
     sqlx::query(
         "UPDATE status_pages SET name = $3, slug = $4, visibility = $5, description = $6, components = $7, updated_by = $8::uuid, updated_at = now(), \
-         logo_url = $9, email_subscriptions = $10, slack_subscriptions = $11, visualization = $12 WHERE org_id = $1 AND id = $2::uuid",
+         logo_url = $9, email_subscriptions = $10, slack_subscriptions = $11, visualization = $12, auto_notice = $13 WHERE org_id = $1 AND id = $2::uuid",
     )
     .bind(&ctx.org_id)
     .bind(&id)
@@ -759,10 +1016,12 @@ pub async fn update(State(st): State<AppState>, Writer(ctx): Writer, Path(id): P
     .bind(input.email_subscriptions)
     .bind(input.slack_subscriptions)
     .bind(input.visualization.as_str())
+    .bind(input.auto_notice)
     .execute(&mut *tx)
     .await
     .map_err(|e| slug_taken(e, &input.slug))?;
     tx.commit().await?;
+    prefill(&st, &ctx.org_id, &components, input.prefill_days);
     ctx.audit(&st, "status_page.updated", &input.slug, &format!("{} ({}, {} components)", input.name, input.visibility.as_str(), components.len())).await;
     Ok(Json(load(&st, &ctx.org_id, &id).await?))
 }
@@ -918,7 +1177,7 @@ mod tests {
     use ComponentStatus::*;
 
     fn component(id: &str, status: ComponentStatus) -> StoredComponent {
-        StoredComponent { id: id.into(), name: id.to_uppercase(), group: None, status, created_at: Some(1_000) }
+        StoredComponent { id: id.into(), name: id.to_uppercase(), group: None, status, created_at: Some(1_000), monitors: vec![], alert_impact: MajorOutage }
     }
 
     fn impact(id: &str, impact: ComponentStatus) -> NoticeImpact {
@@ -935,9 +1194,11 @@ mod tests {
             email_subscriptions: false,
             slack_subscriptions: false,
             visualization: StatusPageVisualization::BarsAndUptime,
+            auto_notice: false,
+            prefill_days: 0,
             components: components
                 .iter()
-                .map(|(name, group, id)| StatusPageComponentInput { id: id.map(Into::into), name: name.to_string(), group: group.map(Into::into), status: Operational })
+                .map(|(name, group, id)| StatusPageComponentInput { id: id.map(Into::into), name: name.to_string(), group: group.map(Into::into), status: Operational, monitors: vec![], alert_impact: MajorOutage })
                 .collect(),
         }
     }
@@ -955,7 +1216,7 @@ mod tests {
         let components = [component("checkout", Operational), component("search", PartialOutage), component("cart", Operational)];
         let first = [impact("checkout", DegradedPerformance), impact("search", DegradedPerformance)];
         let second = [impact("checkout", MajorOutage), impact("gone", MajorOutage)];
-        let current = current_components(&components, &[&first, &second]);
+        let current = current_components(&components, &[&first, &second], &HashMap::new(), (0, 100));
         let statuses: Vec<_> = current.iter().map(|c| (c.id.as_str(), c.status, c.current_status)).collect();
         assert_eq!(statuses, [("checkout", Operational, MajorOutage), ("search", PartialOutage, PartialOutage), ("cart", Operational, Operational)]);
     }
@@ -988,10 +1249,10 @@ mod tests {
     fn pages_keep_known_component_ids_and_give_new_ones_random_ids() {
         let existing = [component("c_checkout", MajorOutage)];
         let mut page = input(&[(" Checkout ", Some(" Storefront "), Some("c_checkout")), ("Search", Some(" "), Some("c_forged")), ("Cart", None, None)]);
-        let stored = check_page(&mut page, &existing, 2_000).unwrap();
+        let stored = check_page(&mut page, &existing, 2_000, &HashMap::new()).unwrap();
         assert_eq!(page.name, "Storefront status");
         // A kept component keeps the time it was added; new ones are stamped now.
-        assert_eq!(stored[0], StoredComponent { id: "c_checkout".into(), name: "Checkout".into(), group: Some("Storefront".into()), status: Operational, created_at: Some(1_000) });
+        assert_eq!(stored[0], StoredComponent { monitors: vec![], alert_impact: MajorOutage, id: "c_checkout".into(), name: "Checkout".into(), group: Some("Storefront".into()), status: Operational, created_at: Some(1_000) });
         assert_eq!((stored[1].created_at, stored[2].created_at), (Some(2_000), Some(2_000)));
         assert_eq!((stored[1].name.as_str(), stored[1].group.as_deref()), ("Search", None));
         assert!(stored[1].id.starts_with("c_") && stored[1].id != "c_forged");
@@ -1000,7 +1261,7 @@ mod tests {
 
     #[test]
     fn pages_are_rejected_with_clear_errors() {
-        let check = |mut page: StatusPageInput| check_page(&mut page, &[], 0).unwrap_err();
+        let check = |mut page: StatusPageInput| check_page(&mut page, &[], 0, &HashMap::new()).unwrap_err();
         let mut nameless = input(&[]);
         nameless.name = " ".into();
         assert_eq!(check(nameless), "The name is required");
@@ -1015,6 +1276,9 @@ mod tests {
         let many: Vec<String> = (0..=MAX_COMPONENTS).map(|i| format!("c{i}")).collect();
         let many: Vec<(&str, Option<&str>, Option<&str>)> = many.iter().map(|n| (n.as_str(), None, None)).collect();
         assert_eq!(check(input(&many)), "A status page has at most 100 components");
+        let mut long_prefill = input(&[]);
+        long_prefill.prefill_days = HISTORY_DAYS as u16 + 1;
+        assert_eq!(check(long_prefill), "History can be filled for at most 60 days");
     }
 
     #[test]
@@ -1022,7 +1286,7 @@ mod tests {
         let check = |url: &str| {
             let mut page = input(&[]);
             page.logo_url = url.into();
-            check_page(&mut page, &[], 0).map(|_| page.logo_url)
+            check_page(&mut page, &[], 0, &HashMap::new()).map(|_| page.logo_url)
         };
         assert_eq!(check(""), Ok("".into()));
         assert_eq!(check(" https://cdn.example.com/logo.png "), Ok("https://cdn.example.com/logo.png".into()));
@@ -1048,5 +1312,81 @@ mod tests {
         assert_eq!(check_impacts(&[impact("cart", MajorOutage)], &components), Err("Component 'cart' is not on this status page".into()));
         assert_eq!(check_impacts(&[impact("checkout", MajorOutage), impact("checkout", PartialOutage)], &components), Err("Component 'CHECKOUT' is impacted twice".into()));
         assert_eq!(check_impacts(&[impact("checkout", Operational)], &components), Err("The impact on 'CHECKOUT' must be degraded performance, partial outage or major outage".into()));
+    }
+
+    fn linked(name: &str, status: MonitorStatus, draft: bool) -> LinkedMonitor {
+        LinkedMonitor { name: name.into(), status, draft, groups: vec![], since: None }
+    }
+
+    #[test]
+    fn monitors_map_alert_to_the_components_alert_impact_and_warn_to_degraded() {
+        assert_eq!(monitor_impact(MonitorStatus::Alert, PartialOutage), PartialOutage);
+        assert_eq!(monitor_impact(MonitorStatus::Alert, MajorOutage), MajorOutage);
+        assert_eq!(monitor_impact(MonitorStatus::Warn, MajorOutage), DegradedPerformance);
+        assert_eq!(monitor_impact(MonitorStatus::Ok, MajorOutage), Operational);
+        assert_eq!(monitor_impact(MonitorStatus::NoData, MajorOutage), Operational, "no data says nothing about the component");
+    }
+
+    #[test]
+    fn a_component_follows_the_worst_of_its_monitors_its_status_and_open_notices() {
+        let mut api = component("api", Operational);
+        api.monitors = vec![1, 2, 99];
+        api.alert_impact = PartialOutage;
+        let mut db = component("db", Operational);
+        db.monitors = vec![1];
+        let monitors = HashMap::from([(1, linked("API latency", MonitorStatus::Warn, false)), (2, linked("API errors", MonitorStatus::Alert, false))]);
+        let current = current_components(&[api, db], &[&[impact("db", MajorOutage)]], &monitors, (0, 100));
+        assert_eq!(current.iter().map(|c| (c.id.as_str(), c.current_status)).collect::<Vec<_>>(), [("api", PartialOutage), ("db", MajorOutage)]);
+        let refs: Vec<_> = current[0].monitors.iter().map(|m| (m.id, m.name.as_str(), m.status)).collect();
+        assert_eq!(refs, [(1, "API latency", MonitorStatus::Warn), (2, "API errors", MonitorStatus::Alert)], "a deleted monitor (99) is left out");
+    }
+
+    #[test]
+    fn components_link_existing_monitors_that_arent_drafts() {
+        let monitors = HashMap::from([(1, linked("API latency", MonitorStatus::Ok, false)), (2, linked("Draft", MonitorStatus::Ok, true))]);
+        let with = |ids: Vec<i64>, alert_impact: ComponentStatus| {
+            let mut page = input(&[("API", Some("app1"), None)]);
+            page.components[0].monitors = ids;
+            page.components[0].alert_impact = alert_impact;
+            check_page(&mut page, &[], 0, &monitors)
+        };
+        let stored = with(vec![1, 1], PartialOutage).unwrap();
+        assert_eq!((stored[0].monitors.clone(), stored[0].alert_impact), (vec![1], PartialOutage), "duplicates are dropped");
+        assert_eq!(with(vec![42], MajorOutage).unwrap_err(), "Monitor 42 doesn't exist");
+        assert_eq!(with(vec![2], MajorOutage).unwrap_err(), "Monitor 'Draft' is a draft: publish it before linking it to a status page");
+        assert_eq!(with(vec![1], Operational).unwrap_err(), "A monitor's alert must make 'API' degraded, partially or majorly out");
+        assert_eq!(with((0..=MAX_COMPONENT_MONITORS as i64).collect(), MajorOutage).unwrap_err(), format!("A component follows at most {MAX_COMPONENT_MONITORS} monitors"));
+        let stored_json = serde_json::to_value(&with(vec![], MajorOutage).unwrap()[0]).unwrap();
+        assert!(stored_json.get("monitors").is_none(), "components without monitors are stored as before: {stored_json}");
+    }
+
+    #[test]
+    fn a_monitors_groups_become_steps_from_their_transitions() {
+        let t = |group: &str, at, from, to| MonitorTransition { group: group.into(), at, from, to };
+        let steps = group_steps(&[t("a", 100, MonitorStatus::Ok, MonitorStatus::Alert), t("a", 200, MonitorStatus::Alert, MonitorStatus::Ok)], &[("a".into(), MonitorStatus::Ok), ("b".into(), MonitorStatus::Warn)]);
+        assert_eq!(steps, vec![vec![(i64::MIN, MonitorStatus::Ok), (100, MonitorStatus::Alert), (200, MonitorStatus::Ok)], vec![(i64::MIN, MonitorStatus::Warn)]]);
+    }
+
+    #[test]
+    fn history_is_the_worst_of_every_group_of_every_monitor_over_time() {
+        use MonitorStatus as M;
+        // Monitor 1, group a: alert 100–200. Group b: warn 150–300. Monitor 2: alert from 250 on.
+        let groups = vec![vec![(i64::MIN, M::Ok), (100, M::Alert), (200, M::Ok)], vec![(i64::MIN, M::Ok), (150, M::Warn), (300, M::Ok)], vec![(i64::MIN, M::Ok), (250, M::Alert)]];
+        let seg = |from, to, impact| HistorySegment { from, to, impact };
+        assert_eq!(component_history(&groups, MajorOutage, 0, 400), vec![seg(100, 200, MajorOutage), seg(200, 250, DegradedPerformance), seg(250, 400, MajorOutage)]);
+        assert_eq!(component_history(&groups, PartialOutage, 120, 180), vec![seg(120, 180, PartialOutage)], "clipped to the range");
+        assert!(component_history(&[vec![(i64::MIN, M::NoData)]], MajorOutage, 0, 400).is_empty());
+    }
+
+    #[test]
+    fn the_public_page_names_no_monitors() {
+        let mut api = component("api", Operational);
+        api.monitors = vec![1];
+        let mut m = linked("API errors", MonitorStatus::Alert, false);
+        m.groups = vec![vec![(i64::MIN, MonitorStatus::Ok), (10, MonitorStatus::Alert), (20, MonitorStatus::Ok)]];
+        let components = current_components(&[api], &[], &HashMap::from([(1, m)]), (0, 100));
+        let page = public_components(components);
+        assert!(page[0].monitors.is_empty());
+        assert_eq!((page[0].current_status, page[0].history.len()), (MajorOutage, 1), "its status and history stay");
     }
 }

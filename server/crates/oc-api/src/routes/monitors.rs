@@ -1344,6 +1344,53 @@ async fn insert_event(
     Ok(())
 }
 
+/// Fills a monitor's history over `[from, before)` by replaying it over its data (no notifications, no incidents),
+/// for a status page that shows the days before the monitor existed. Only transitions before its earliest recorded
+/// one are written, under a per-monitor lock, so filling twice adds nothing. Synthetic tests aren't replayed.
+/// Returns the transitions written.
+pub(crate) async fn replay_before(st: &AppState, org: &str, id: i64, from: i64) -> Result<usize, ApiError> {
+    let Some(row): Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE m.org_id = $1 AND m.id = $2 AND m.type <> 'synthetics'"))).bind(org).bind(id).fetch_optional(&st.postgres).await? else {
+        return Ok(0);
+    };
+    let Some(opts) = serde_json::from_value::<MonitorOptions>(row.definition.clone()).ok() else { return Ok(0) };
+    let mut tx = st.postgres.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(format!("monitor-replay:{id}")).execute(&mut *tx).await?;
+    let (first,): (Option<i64>,) = sqlx::query_as("SELECT (extract(epoch FROM min(created_at)) * 1000)::bigint FROM monitor_events WHERE monitor_id = $1").bind(id).fetch_one(&mut *tx).await?;
+    let before = first.unwrap_or(i64::MAX).min(row.created_at);
+    if before <= from {
+        return Ok(0);
+    }
+    // A day per query keeps minute-level points; the groups' points are joined for one replay.
+    let mut points: BTreeMap<String, (BTreeMap<String, String>, Vec<(i64, f64)>)> = BTreeMap::new();
+    let mut day = from - opts.lookback_ms();
+    while day < before {
+        let range = TimeRange { from: day, to: (day + DAY_MS).min(before) };
+        match monitor_series(st, org, &LogAccess::org_background(), MonitorType::parse(&row.kind), &row.query, range, 1000).await {
+            Ok(groups) => {
+                for g in groups {
+                    let e = points.entry(group_key(&g.tags)).or_insert_with(|| (g.tags.clone(), Vec::new()));
+                    e.1.extend(g.points.into_iter().filter(|p| p.0 >= range.from && p.0 < range.to));
+                }
+            }
+            Err(ApiError::BadRequest(_)) => return Ok(0),
+            Err(e) => return Err(e),
+        }
+        day += DAY_MS;
+    }
+    let series: Vec<Group> = points.into_values().map(|(tags, points)| Group { tags, points }).collect();
+    let b = backtest(&opts, &series, from, before, 60_000);
+    let downtimes = load_downtimes(st, org).await?;
+    let m = Loaded::new(row.clone(), Vec::new(), &downtimes, now_ms());
+    let mut written = 0;
+    for t in b.transitions.iter().filter(|t| t.at < before) {
+        let muted = row.draft || m.group_muted(&t.group, &downtimes, t.at).is_some();
+        insert_event(&mut tx, &row, &opts, &t.group, &parse_group_key(&t.group), t.from, t.to, t.value, muted, Some(t.at)).await?;
+        written += 1;
+    }
+    tx.commit().await?;
+    Ok(written)
+}
+
 /// Replays a new monitor over the last day so its history, status bars and the quality report
 /// have something to show (used by the demo seed).
 pub(crate) async fn backfill(st: &AppState, id: i64) -> Result<(), ApiError> {
