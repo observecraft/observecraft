@@ -2078,42 +2078,21 @@ async fn object_events(ch: &clickhouse::Client, cluster: &str, uids: &[String], 
         name: String,
         count: u32,
     }
-    #[derive(clickhouse::Row, Deserialize)]
-    struct DdEv {
-        ts: i64,
-        alert: String,
-        tags: String,
-        body: String,
-    }
     const COLUMNS: &str = "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, Type AS typ, Reason AS reason, Note AS note, RegardingKind AS kind, RegardingName AS name, Count AS count FROM otel.k8s_events \
          WHERE OrgId = {oc_org:String} AND Cluster = ?";
-    const DD_COLUMNS: &str = "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, LogAttributes['alert_type'] AS alert, LogAttributes['tags'] AS tags, Body AS body FROM otel.otel_events \
-         WHERE OrgId = {oc_org:String} AND TimestampTime > now() - INTERVAL 7 DAY AND LogAttributes['source_type_name'] = 'kubernetes' AND ResourceAttributes['k8s.cluster.name'] = ?";
-    let (otel, datadog) = match objects {
-        None => (
-            ch.query(&format!("{COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all::<Ev>().await?,
-            ch.query(&format!("{DD_COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all::<DdEv>().await?,
-        ),
-        Some(objects) => {
-            let keys: Vec<String> = objects.iter().map(|(kind, ns, name)| format!("{kind}/{ns}/{name}")).collect();
-            (
-                ch.query(&format!("{COLUMNS} AND (RegardingUid IN ? OR concat(RegardingKind, '/', RegardingNamespace, '/', RegardingName) IN ?) ORDER BY Timestamp DESC LIMIT 200"))
-                    .bind(cluster)
-                    .bind(uids)
-                    .bind(&keys)
-                    .fetch_all::<Ev>()
-                    .await?,
-                ch.query(&format!(
-                    "{DD_COLUMNS} AND concat(extract(LogAttributes['tags'], '(?:^|,)kube_kind:([^,]*)'), '/', extract(LogAttributes['tags'], '(?:^|,)kube_namespace:([^,]*)'), '/', \
-                     extract(LogAttributes['tags'], '(?:^|,)kube_name:([^,]*)')) IN ? ORDER BY Timestamp DESC LIMIT 200"
-                ))
+    let keys: Option<Vec<String>> = objects.map(|objects| objects.iter().map(|(kind, ns, name)| format!("{kind}/{ns}/{name}")).collect());
+    let otel = match &keys {
+        None => ch.query(&format!("{COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all::<Ev>().await?,
+        Some(keys) => {
+            ch.query(&format!("{COLUMNS} AND (RegardingUid IN ? OR concat(RegardingKind, '/', RegardingNamespace, '/', RegardingName) IN ?) ORDER BY Timestamp DESC LIMIT 200"))
                 .bind(cluster)
-                .bind(&keys)
-                .fetch_all::<DdEv>()
-                .await?,
-            )
+                .bind(uids)
+                .bind(keys)
+                .fetch_all::<Ev>()
+                .await?
         }
     };
+    let datadog = datadog_event_rows(ch, cluster, keys.as_deref()).await?;
     let mut events: Vec<KubeEvent> = otel
         .into_iter()
         .map(|e| KubeEvent { timestamp: e.ts, event_type: e.typ, reason: e.reason, message: e.note, object_kind: e.kind, object_name: e.name, count: e.count })
@@ -2122,6 +2101,35 @@ async fn object_events(ch: &clickhouse::Client, cluster: &str, uids: &[String], 
     events.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
     events.truncate(200);
     Ok(events)
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct DatadogEventRow {
+    ts: i64,
+    alert: String,
+    tags: String,
+    body: String,
+}
+
+/// The Datadog Agent's Kubernetes events of the last 7 days in `cluster`, about the objects `keys`
+/// (`kind/namespace/name`) or all of them (None), newest 200. The tag regexes have no `?`: the client takes
+/// every `?` for a parameter.
+async fn datadog_event_rows(ch: &clickhouse::Client, cluster: &str, keys: Option<&[String]>) -> Result<Vec<DatadogEventRow>, clickhouse::error::Error> {
+    const COLUMNS: &str = "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, LogAttributes['alert_type'] AS alert, LogAttributes['tags'] AS tags, Body AS body FROM otel.otel_events \
+         WHERE OrgId = {oc_org:String} AND TimestampTime > now() - INTERVAL 7 DAY AND LogAttributes['source_type_name'] = 'kubernetes' AND ResourceAttributes['k8s.cluster.name'] = ?";
+    match keys {
+        None => ch.query(&format!("{COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all().await,
+        Some(keys) => {
+            ch.query(&format!(
+                "{COLUMNS} AND concat(regexpExtract(LogAttributes['tags'], '(^|,)kube_kind:([^,]*)', 2), '/', regexpExtract(LogAttributes['tags'], '(^|,)kube_namespace:([^,]*)', 2), '/', \
+                 regexpExtract(LogAttributes['tags'], '(^|,)kube_name:([^,]*)', 2)) IN ? ORDER BY Timestamp DESC LIMIT 200"
+            ))
+            .bind(cluster)
+            .bind(keys)
+            .fetch_all()
+            .await
+        }
+    }
 }
 
 /// A Datadog Agent Kubernetes event as one event per reason: its body has a `<count> **<Reason>**: <message>` line
@@ -2483,6 +2491,23 @@ mod tests {
         assert_eq!(got, vec![ev("Pulled", "Container image \"order-service:1.4\" already present", 2), ev("BackOff", "Back-off restarting failed container", 1)]);
         assert_eq!(datadog_events(1_000, "info", tags, body)[0].event_type, "Normal");
         assert!(datadog_events(1_000, "info", tags, "%%% \n no event lines \n %%%").is_empty());
+    }
+
+    /// The client takes every `?` of a query for a parameter: a `?` in the SQL itself (a regex's `(?:`) fails the
+    /// query before it is sent. Against an address nothing listens on, the queries must fail on the connection.
+    #[tokio::test]
+    async fn the_event_queries_bind_every_parameter() {
+        let ch = clickhouse::Client::default().with_url("http://127.0.0.1:1").with_setting("param_oc_org", "acme");
+        let pod = ("Pod".to_string(), "shop".to_string(), "order-service-1".to_string());
+        let keys = ["Pod/shop/order-service-1".to_string()];
+        for objects in [Some(std::slice::from_ref(&pod)), None] {
+            let err = object_events(&ch, "shop-prod", &["uid-1".to_string()], objects).await.unwrap_err();
+            assert!(!matches!(err, clickhouse::error::Error::InvalidParams(_)), "{err}");
+        }
+        for keys in [Some(&keys[..]), None] {
+            let err = datadog_event_rows(&ch, "shop-prod", keys).await.err().expect("nothing listens");
+            assert!(!matches!(err, clickhouse::error::Error::InvalidParams(_)), "{err}");
+        }
     }
 
     /// Clusters running the Datadog Agent send their events as Datadog events (`otel.otel_events`), not to
