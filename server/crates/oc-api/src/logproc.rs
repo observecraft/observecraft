@@ -107,7 +107,11 @@ pub struct Indexer {
     forwarder: Arc<Forwarder>,
     /// Each org's Sensitive Data Scanner, run after the pipelines.
     pub(crate) sds: Arc<crate::sds::Scanners>,
+    /// The tags of each org's Datadog Agent hosts (`datadog_hosts`), by host: Datadog adds them to the host's logs.
+    host_tags: RwLock<HashMap<String, Arc<HostTags>>>,
 }
+
+type HostTags = HashMap<String, Vec<(String, String)>>;
 
 #[derive(sqlx::FromRow)]
 struct LogMetricRow {
@@ -213,6 +217,7 @@ impl Indexer {
         }
         *self.pipelines.write().unwrap() = by_org.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
         self.reload_standard_attributes(st).await?;
+        self.reload_host_tags(st).await?;
         self.forwarder.reload(st).await?;
         self.sds.reload(&st.postgres).await?;
         self.reload_log_metrics(st).await
@@ -231,6 +236,33 @@ impl Indexer {
         }
         *self.standard.write().unwrap() = by_org.into_iter().map(|(org, o)| (org, Arc::new(Remapper::compile(&standard_attributes::merge(&o))))).collect();
         Ok(())
+    }
+
+    async fn reload_host_tags(&self, st: &AppState) -> Result<(), sqlx::Error> {
+        let rows: Vec<(String, String, Vec<String>)> = sqlx::query_as(
+            "SELECT h.org_id, h.host, h.host_tags FROM datadog_hosts h JOIN orgs o ON o.id = h.org_id \
+             WHERE o.status = 'active' AND cardinality(h.host_tags) > 0 AND h.updated_at > now() - interval '2 days'",
+        )
+        .fetch_all(&st.postgres)
+        .await?;
+        self.set_host_tags(rows);
+        Ok(())
+    }
+
+    /// `(org, host, ["key:value", …])` rows; tags without a value are left out.
+    fn set_host_tags(&self, rows: Vec<(String, String, Vec<String>)>) {
+        let mut by_org: HashMap<String, HostTags> = HashMap::new();
+        for (org, host, tags) in rows {
+            let tags = tags.iter().filter_map(|t| t.split_once(':')).filter(|(k, v)| !k.is_empty() && !v.is_empty()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            by_org.entry(org).or_default().insert(host, tags);
+        }
+        *self.host_tags.write().unwrap() = by_org.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+    }
+
+    /// The host tags `host` carries in `org` that `has` doesn't name already.
+    fn host_tags_for(&self, org: &str, host: &str, has: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+        let all = self.host_tags.read().unwrap();
+        all.get(org).and_then(|hosts| hosts.get(host)).map(|tags| tags.iter().filter(|(k, _)| !has(k)).cloned().collect()).unwrap_or_default()
     }
 
     fn standard_for(&self, org: &str) -> Arc<Remapper> {
@@ -475,6 +507,8 @@ fn prepare_batch(ix: &Indexer, body: &[u8], now: i64) -> Vec<Value> {
 pub(crate) fn prepare_normalized(ix: &Indexer, rows: &mut [crate::log_normalize::Row], now: i64) {
     let all = ix.pipelines.read().unwrap().clone();
     for row in rows {
+        let added = ix.host_tags_for(&row.org_id, &row.host, |k| row.tags.contains_key(k));
+        row.tags.extend(added);
         let org_pipelines = all.get(&row.org_id).cloned().unwrap_or_default();
         let standard = ix.standard_for(&row.org_id);
         if org_pipelines.is_empty() && !standard.names_an_alias(row.attr.keys()) {
@@ -528,6 +562,15 @@ pub(crate) fn prepare_rows(ix: &Indexer, input: Vec<Value>, now: i64) -> Vec<Val
         let org_id = ev.get("org_id").and_then(Value::as_str).unwrap_or("").to_string();
         let org_pipelines = ix.pipelines.read().unwrap().get(&org_id).cloned().unwrap_or_default();
         let clock = ev.get("id").and_then(Value::as_str).map(|id| log_metrics::processing_clock(id, now)).unwrap_or(now);
+        let host = ev.get("host").and_then(Value::as_str).unwrap_or_default();
+        let added = ix.host_tags_for(&org_id, host, |k| ev.get("tags").is_some_and(|t| t.get(k).is_some()));
+        if !added.is_empty() {
+            if !ev.get("tags").is_some_and(Value::is_object) {
+                ev["tags"] = Value::Object(Default::default());
+            }
+            let tags = ev["tags"].as_object_mut().unwrap();
+            tags.extend(added.into_iter().map(|(k, v)| (k, Value::String(v))));
+        }
         pipelines::process_row(&org_pipelines, &ix.standard_for(&org_id), &mut ev, clock);
         ix.sds.scan_row(&org_id, &mut ev);
         rows.push(ev);
@@ -1238,6 +1281,27 @@ mod tests {
         assert_eq!(rows[0]["attr"]["http.url"], "/cart");
         assert_eq!(serde_json::from_str::<Value>(rows[0]["attributes"].as_str().unwrap()).unwrap()["http"]["status_code"], 503);
         assert_eq!((rows[1]["index_name"].as_str(), rows[1]["status"].as_str()), (Some("main"), Some("info")));
+    }
+
+    /// The Datadog Agent sends `kube_cluster_name` and its other host tags with the host's metadata, not with its
+    /// logs: as Datadog does, the logs of a host get them (their own tags win), before pipelines and routing.
+    #[test]
+    fn logs_get_their_hosts_tags_without_losing_their_own() {
+        let ix = indexer(vec![rule("prod", "kube_cluster_name:aks-prod", None, vec![]), rule("main", "", None, vec![])]);
+        ix.set_host_tags(vec![("acme".into(), "node-1-aks-prod".into(), vec!["kube_cluster_name:aks-prod".into(), "env:shared".into(), "no-value".into()])]);
+        let log = |id: &str, host: &str| format!("{{\"org_id\":\"acme\",\"id\":\"{id}\",\"service\":\"api\",\"host\":\"{host}\",\"status\":\"info\",\"message\":\"m\",\"tags\":{{\"env\":\"beacon\"}},\"attr\":{{}},\"attributes\":\"{{}}\"}}\n");
+        let body = [log("1", "node-1-aks-prod"), log("2", "laptop")].concat();
+        let (out, _, kept) = route_batch(&ix, body.as_bytes());
+        assert_eq!(kept, 2);
+        let rows: Vec<Value> = out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).unwrap()).collect();
+        assert_eq!((rows[0]["index_name"].as_str(), &rows[0]["tags"]), (Some("prod"), &serde_json::json!({"kube_cluster_name": "aks-prod", "env": "beacon"})));
+        assert_eq!((rows[1]["index_name"].as_str(), &rows[1]["tags"]), (Some("main"), &serde_json::json!({"env": "beacon"})));
+
+        let fields = serde_json::json!({"source_type": "kafka", "_oc_kafka_headers": {"x-oc-org": "acme"}, "message": "m", "hostname": "node-1-aks-prod", "ddtags": "env:beacon"});
+        let now = chrono::Utc::now();
+        let mut typed = vec![crate::log_normalize::normalize(crate::log_normalize::LogEvent { fields: fields.as_object().unwrap().clone(), timestamp: Some(now) }, now).unwrap()];
+        prepare_normalized(&ix, &mut typed, now.timestamp_millis());
+        assert_eq!((typed[0].tags.get("kube_cluster_name").map(String::as_str), typed[0].tags.get("env").map(String::as_str)), (Some("aks-prod"), Some("beacon")));
     }
 
     #[test]
