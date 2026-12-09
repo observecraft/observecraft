@@ -1297,6 +1297,10 @@ async fn evaluate_inner(st: &AppState, id: i64, now: i64) -> Result<(), ApiError
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    // Monitors linked to status page components declare incidents.
+    if let Err(e) = super::status_pages::after_evaluation(st, id).await {
+        tracing::warn!(monitor = id, error = %e, "status page incident handling failed");
+    }
     Ok(())
 }
 

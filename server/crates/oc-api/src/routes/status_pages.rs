@@ -481,6 +481,195 @@ fn public_components(components: Vec<StatusPageComponent>) -> Vec<StatusPageComp
     components.into_iter().map(|c| StatusPageComponent { monitors: Vec::new(), ..c }).collect()
 }
 
+// ================================================================ incidents of linked monitors
+
+/// A status page component that follows a monitor.
+#[derive(Serialize, ToSchema, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowingComponent {
+    pub page_id: String,
+    pub page_name: String,
+    pub component_id: String,
+    pub component_name: String,
+    /// What the monitor's alert makes the component.
+    pub alert_impact: ComponentStatus,
+    #[serde(skip)]
+    auto_notice: bool,
+}
+
+/// The components following `monitor` on the pages `(id, name, components)`, in page order.
+fn components_following(pages: &[(String, String, Value)], monitor: i64) -> Vec<FollowingComponent> {
+    pages
+        .iter()
+        .flat_map(|(id, name, components)| {
+            stored_components(components.clone()).into_iter().filter(|c| c.monitors.contains(&monitor)).map(move |c| FollowingComponent {
+                page_id: id.clone(),
+                page_name: name.clone(),
+                component_id: c.id,
+                component_name: c.name,
+                alert_impact: c.alert_impact,
+                auto_notice: false,
+            })
+        })
+        .collect()
+}
+
+/// The pages whose components follow `monitor`: `(id, name, components, auto_notice)`.
+async fn pages_following(st: &AppState, org: &str, monitor: i64) -> Result<Vec<(String, String, Value, bool)>, ApiError> {
+    Ok(sqlx::query_as("SELECT id::text, name, components, auto_notice FROM status_pages WHERE org_id = $1 AND components @> $2 ORDER BY lower(name)")
+        .bind(org)
+        .bind(serde_json::json!([{ "monitors": [monitor] }]))
+        .fetch_all(&st.postgres)
+        .await?)
+}
+
+/// The components following `monitor` with their pages' `auto_notice`.
+async fn following(st: &AppState, org: &str, monitor: i64) -> Result<Vec<FollowingComponent>, ApiError> {
+    let pages = pages_following(st, org, monitor).await?;
+    let auto: HashMap<String, bool> = pages.iter().map(|p| (p.0.clone(), p.3)).collect();
+    let pages: Vec<(String, String, Value)> = pages.into_iter().map(|p| (p.0, p.1, p.2)).collect();
+    Ok(components_following(&pages, monitor).into_iter().map(|c| FollowingComponent { auto_notice: auto[&c.page_id], ..c }).collect())
+}
+
+/// The status page components that follow the monitor (its alerts make them out and declare incidents).
+#[utoipa::path(get, path = "/api/v1/monitors/{id}/status-page-components", operation_id = "list_monitor_status_page_components", params(("id" = i64, Path)),
+    responses((status = 200, body = Vec<FollowingComponent>)), tag = "incidents")]
+pub async fn monitor_components(State(st): State<AppState>, ctx: AuthContext, Path(id): Path<i64>) -> ApiResult<Vec<FollowingComponent>> {
+    Ok(Json(following(&st, &ctx.org_id, id).await?))
+}
+
+/// What an evaluation of a monitor linked to components does to its incidents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IncidentAction {
+    Nothing,
+    /// Declare an incident.
+    Declare,
+    /// Note on its open incident that it alerts again.
+    AlertingAgain,
+    /// Note on its open incident that it recovered; the incident stays open for its responders.
+    Recovered,
+}
+
+/// The incident the monitor declared last.
+#[derive(Clone, Copy, Debug)]
+struct LatestLink {
+    incident_open: bool,
+    recovered: bool,
+}
+
+/// An alert declares an incident unless the monitor's last one is still open; `silenced` (muted or draft)
+/// monitors declare nothing.
+fn incident_action(status: MonitorStatus, silenced: bool, latest: Option<LatestLink>) -> IncidentAction {
+    let open = latest.filter(|l| l.incident_open);
+    match status {
+        MonitorStatus::Alert if silenced => IncidentAction::Nothing,
+        MonitorStatus::Alert => match open {
+            None => IncidentAction::Declare,
+            Some(l) if l.recovered => IncidentAction::AlertingAgain,
+            Some(_) => IncidentAction::Nothing,
+        },
+        MonitorStatus::Ok if open.is_some_and(|l| !l.recovered) => IncidentAction::Recovered,
+        _ => IncidentAction::Nothing,
+    }
+}
+
+/// A monitor's priority (P1–P5) as an incident severity; SEV-3 without one.
+fn severity_of(priority: Option<i16>) -> String {
+    match priority {
+        Some(p @ 1..=5) => format!("SEV-{p}"),
+        _ => "SEV-3".into(),
+    }
+}
+
+/// After a monitor's evaluation: if components follow it, its alert declares an incident (impacting them, and
+/// opening a notice on pages with `auto_notice`), and recovery or a new alert is noted on that incident. Called
+/// after every evaluation, so a missed one is made up at the next.
+pub(crate) async fn after_evaluation(st: &AppState, monitor: i64) -> Result<(), ApiError> {
+    let Some((org, name, status, priority, draft)): Option<(String, String, String, Option<i16>, bool)> =
+        sqlx::query_as("SELECT org_id, name, status, priority, draft FROM monitors WHERE id = $1").bind(monitor).fetch_optional(&st.postgres).await?
+    else {
+        return Ok(());
+    };
+    let affected = following(st, &org, monitor).await?;
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let status = MonitorStatus::parse(&status);
+    let mut tx = st.postgres.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(format!("status-page-monitor:{monitor}")).execute(&mut *tx).await?;
+    let (muted,): (bool,) = sqlx::query_as("SELECT COALESCE((SELECT muted FROM monitor_events WHERE monitor_id = $1 AND to_status = 'alert' ORDER BY created_at DESC, id DESC LIMIT 1), false)")
+        .bind(monitor)
+        .fetch_one(&mut *tx)
+        .await?;
+    let latest: Option<(i64, bool, bool)> = sqlx::query_as(
+        "SELECT l.incident_id, i.status <> 'resolved', l.recovered_at IS NOT NULL FROM status_page_monitor_incidents l JOIN incidents i ON i.id = l.incident_id \
+         WHERE l.monitor_id = $1 ORDER BY l.declared_at DESC LIMIT 1",
+    )
+    .bind(monitor)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let action = incident_action(status, muted || draft, latest.map(|(_, open, recovered)| LatestLink { incident_open: open, recovered }));
+    let mut declared = None;
+    match (action, latest) {
+        (IncidentAction::Nothing, _) => return Ok(()),
+        (IncidentAction::Recovered, Some((incident, ..))) => {
+            super::incidents::monitor_note(&mut tx, incident, &format!("Monitor '{name}' recovered.")).await?;
+            sqlx::query("UPDATE status_page_monitor_incidents SET recovered_at = now() WHERE monitor_id = $1 AND incident_id = $2").bind(monitor).bind(incident).execute(&mut *tx).await?;
+        }
+        (IncidentAction::AlertingAgain, Some((incident, ..))) => {
+            super::incidents::monitor_note(&mut tx, incident, &format!("Monitor '{name}' is alerting again.")).await?;
+            sqlx::query("UPDATE status_page_monitor_incidents SET recovered_at = NULL WHERE monitor_id = $1 AND incident_id = $2").bind(monitor).bind(incident).execute(&mut *tx).await?;
+        }
+        (IncidentAction::Declare, _) => {
+            let names: Vec<String> = affected.iter().map(|c| format!("{} ({})", c.component_name, c.page_name)).collect();
+            let summary = format!("Declared because monitor '{name}' (#{monitor}) is alerting. Status page components following it: {}.", names.join(", "));
+            let (ir, incident) = super::incidents::declare_from_monitor(&mut tx, &org, &format!("{name} is alerting"), &severity_of(priority), &summary).await?;
+            sqlx::query("INSERT INTO status_page_monitor_incidents (org_id, monitor_id, incident_id) VALUES ($1, $2, $3)").bind(&org).bind(monitor).bind(incident).execute(&mut *tx).await?;
+            for c in &affected {
+                sqlx::query("INSERT INTO incident_impacts (incident_id, description, start_at) VALUES ($1, $2, now())")
+                    .bind(incident)
+                    .bind(format!("Status page '{}': {} — {}", c.page_name, c.component_name, serde_json::to_value(c.alert_impact).ok().and_then(|v| v.as_str().map(|s| s.replace('_', " "))).unwrap_or_default()))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // One notice per page that asks for it, on all of its components that follow the monitor.
+            let mut noticed: HashSet<&str> = HashSet::new();
+            for page in &affected {
+                let page_id = page.page_id.as_str();
+                if !page.auto_notice || !noticed.insert(page_id) {
+                    continue;
+                }
+                let impacts: Vec<NoticeImpact> =
+                    affected.iter().filter(|c| c.page_id == page_id).map(|c| NoticeImpact { component_id: c.component_id.clone(), impact: c.alert_impact }).collect();
+                let (notice,): (String,) = sqlx::query_as(
+                    "INSERT INTO status_page_notices (org_id, page_id, title, status, impacts, incident_id) VALUES ($1, $2::uuid, $3, 'investigating', $4, $5) RETURNING id::text",
+                )
+                .bind(&org)
+                .bind(page_id)
+                .bind(format!("{name} is alerting"))
+                .bind(json(&impacts))
+                .bind(ir)
+                .fetch_one(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO status_page_notice_updates (org_id, notice_id, status, message, impacts) VALUES ($1, $2::uuid, 'investigating', $3, $4)")
+                    .bind(&org)
+                    .bind(&notice)
+                    .bind("We're investigating an issue affecting this service.")
+                    .bind(json(&impacts))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            declared = Some(ir);
+        }
+        _ => return Ok(()),
+    }
+    tx.commit().await?;
+    if let Some(ir) = declared {
+        super::incidents::declared(st, &org, ir).await?;
+    }
+    Ok(())
+}
+
 // ================================================================ validation
 
 /// Trims a required text and checks its length.
@@ -1388,5 +1577,98 @@ mod tests {
         let page = public_components(components);
         assert!(page[0].monitors.is_empty());
         assert_eq!((page[0].current_status, page[0].history.len()), (MajorOutage, 1), "its status and history stay");
+    }
+
+    #[test]
+    fn a_linked_monitors_alert_declares_one_incident_until_it_is_resolved() {
+        use IncidentAction::*;
+        let open = |recovered| Some(LatestLink { incident_open: true, recovered });
+        let resolved = Some(LatestLink { incident_open: false, recovered: true });
+        assert_eq!(incident_action(MonitorStatus::Alert, false, None), Declare);
+        assert_eq!(incident_action(MonitorStatus::Alert, false, open(false)), Nothing, "still alerting: same incident");
+        assert_eq!(incident_action(MonitorStatus::Alert, false, open(true)), AlertingAgain, "alerts again while its incident is open");
+        assert_eq!(incident_action(MonitorStatus::Alert, false, resolved), Declare, "a new alert after the incident was resolved");
+        assert_eq!(incident_action(MonitorStatus::Alert, true, None), Nothing, "muted or draft monitors declare nothing");
+        assert_eq!(incident_action(MonitorStatus::Warn, false, None), Nothing, "warnings only degrade the component");
+        assert_eq!(incident_action(MonitorStatus::Ok, false, open(false)), Recovered, "noted, the incident stays open");
+        assert_eq!(incident_action(MonitorStatus::Ok, false, open(true)), Nothing);
+        assert_eq!(incident_action(MonitorStatus::NoData, false, open(false)), Nothing, "no data isn't a recovery");
+    }
+
+    #[test]
+    fn incidents_take_their_severity_from_the_monitors_priority() {
+        assert_eq!(severity_of(Some(1)), "SEV-1");
+        assert_eq!(severity_of(Some(5)), "SEV-5");
+        assert_eq!(severity_of(None), "SEV-3");
+        assert_eq!(severity_of(Some(9)), "SEV-3");
+    }
+
+    /// The whole flow on Postgres: a linked monitor's alert declares an incident (with a notice on pages that ask
+    /// for one), evaluating again adds nothing, recovery and a new alert are noted on it, and after it's resolved
+    /// the next alert declares a new one. Needs OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL.
+    #[tokio::test]
+    async fn linked_monitors_declare_incidents_and_open_notices() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "stp-incidents").await;
+        let monitor = |name: &str| {
+            sqlx::query_scalar::<_, i64>("INSERT INTO monitors (org_id, name, type, query, definition, status, priority, tags, draft) VALUES ($1, $2, 'metric', 'avg:system.cpu.user{*}', '{}'::jsonb, 'ok', 1, '{}', false) RETURNING id")
+                .bind(&org)
+                .bind(name.to_string())
+                .fetch_one(&st.postgres)
+        };
+        let (api, unlinked) = (monitor("API errors").await.unwrap(), monitor("Unlinked").await.unwrap());
+        let components = serde_json::json!([{"id": "c_api", "name": "API", "group": "app1", "status": "operational", "monitors": [api], "alert_impact": "partial_outage"}]);
+        for (slug, auto) in [("app1-public", false), ("app1-internal", true)] {
+            sqlx::query("INSERT INTO status_pages (org_id, name, slug, visibility, components, auto_notice) VALUES ($1, $2, $3, 'internal', $4, $5)")
+                .bind(&org)
+                .bind(slug)
+                .bind(format!("{slug}-{}", crate::routes::metrics::now_ms()))
+                .bind(&components)
+                .bind(auto)
+                .execute(&st.postgres)
+                .await
+                .unwrap();
+        }
+        let set = |id: i64, status: &str| sqlx::query("UPDATE monitors SET status = $2 WHERE id = $1").bind(id).bind(status.to_string()).execute(&st.postgres);
+        let count = |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).bind(&org).fetch_one(&st.postgres);
+        let incidents = || count("SELECT count(*) FROM incidents WHERE org_id = $1");
+        let notes = || count("SELECT count(*) FROM incident_events e JOIN incidents i ON i.id = e.incident_id WHERE i.org_id = $1 AND e.kind = 'note'");
+
+        set(api, "alert").await.unwrap();
+        set(unlinked, "alert").await.unwrap();
+        for _ in 0..2 {
+            after_evaluation(st, api).await.unwrap();
+            after_evaluation(st, unlinked).await.unwrap();
+        }
+        assert_eq!(incidents().await.unwrap(), 1, "one incident, for the linked monitor only");
+        let (severity, detection, title): (String, String, String) =
+            sqlx::query_as("SELECT severity, detection_method, title FROM incidents WHERE org_id = $1").bind(&org).fetch_one(&st.postgres).await.unwrap();
+        assert_eq!((severity.as_str(), detection.as_str(), title.as_str()), ("SEV-1", "monitor", "API errors is alerting"));
+        let notices: Vec<(String, Value)> =
+            sqlx::query_as("SELECT n.status, n.impacts FROM status_page_notices n WHERE n.org_id = $1 AND n.incident_id IS NOT NULL").bind(&org).fetch_all(&st.postgres).await.unwrap();
+        assert_eq!(notices, vec![("investigating".to_string(), serde_json::json!([{"componentId": "c_api", "impact": "partial_outage"}]))], "only the page that asks for it");
+
+        set(api, "ok").await.unwrap();
+        after_evaluation(st, api).await.unwrap();
+        set(api, "alert").await.unwrap();
+        after_evaluation(st, api).await.unwrap();
+        assert_eq!((incidents().await.unwrap(), notes().await.unwrap()), (1, 2), "recovery and the new alert are noted on the open incident");
+
+        sqlx::query("UPDATE incidents SET status = 'resolved' WHERE org_id = $1").bind(&org).execute(&st.postgres).await.unwrap();
+        after_evaluation(st, api).await.unwrap();
+        assert_eq!(incidents().await.unwrap(), 2, "an alert after the incident was resolved declares a new one");
+        sqlx::query("DELETE FROM orgs WHERE id = $1").bind(&org).execute(&st.postgres).await.unwrap();
+    }
+
+    #[test]
+    fn a_monitor_lists_the_components_following_it_on_every_page() {
+        let mut api = component("c_api", Operational);
+        api.monitors = vec![7];
+        let ui = component("c_ui", Operational);
+        let pages = vec![("p1".to_string(), "App1".to_string(), json(&vec![api.clone(), ui])), ("p2".to_string(), "Internal".to_string(), json(&vec![api]))];
+        let got: Vec<_> = components_following(&pages, 7).into_iter().map(|c| (c.page_id, c.page_name, c.component_id)).collect();
+        assert_eq!(got, [("p1".to_string(), "App1".to_string(), "c_api".to_string()), ("p2".to_string(), "Internal".to_string(), "c_api".to_string())]);
+        assert!(components_following(&pages, 8).is_empty());
     }
 }

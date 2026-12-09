@@ -519,6 +519,48 @@ pub async fn declare(State(st): State<AppState>, _: Writer, OrgId(org): OrgId, C
     Ok(Json(detail))
 }
 
+/// Who declares and notes incidents for monitors (no member does).
+pub(crate) const MONITORS_AUTHOR: &str = "ObserveCraft Monitors";
+
+/// Declares an incident detected by a monitor, without a commander, in the caller's transaction; returns its IR
+/// number and row id. The caller runs the `declared` workflows after committing ([`declared`]).
+pub(crate) async fn declare_from_monitor(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, org: &str, title: &str, severity: &str, summary: &str) -> Result<(i32, i64), ApiError> {
+    let title = check_title(title)?;
+    check_severity(severity)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))").bind(format!("incidents:{org}")).execute(&mut **tx).await?;
+    let (id, pk): (i32, i64) = sqlx::query_as(
+        "INSERT INTO incidents (org_id, public_id, title, severity, detection_method, declared_by, summary, customer_impact) \
+         SELECT $1, COALESCE(max(public_id), 0) + 1, $2, $3, 'monitor', $4, $5, true FROM incidents WHERE org_id = $1 RETURNING public_id, id",
+    )
+    .bind(org)
+    .bind(&title)
+    .bind(severity)
+    .bind(MONITORS_AUTHOR)
+    .bind(summary)
+    .fetch_one(&mut **tx)
+    .await?;
+    sqlx::query("INSERT INTO incident_events (incident_id, kind, author, body) VALUES ($1, 'declared', $2, $3)")
+        .bind(pk)
+        .bind(MONITORS_AUTHOR)
+        .bind(format!("Incident declared with severity {severity}"))
+        .execute(&mut **tx)
+        .await?;
+    Ok((id, pk))
+}
+
+/// A timeline note by [`MONITORS_AUTHOR`].
+pub(crate) async fn monitor_note(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, incident: i64, body: &str) -> Result<(), ApiError> {
+    sqlx::query("INSERT INTO incident_events (incident_id, kind, author, body) VALUES ($1, 'note', $2, $3)").bind(incident).bind(MONITORS_AUTHOR).bind(body).execute(&mut **tx).await?;
+    Ok(())
+}
+
+/// Runs the org's workflows for an incident declared outside [`declare`].
+pub(crate) async fn declared(st: &AppState, org: &str, id: i32) -> Result<(), ApiError> {
+    let detail = detail_of(st, org, id).await?;
+    super::workflows::on_incident(st, org, "declared", &detail.incident).await;
+    Ok(())
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct IncidentPatch {

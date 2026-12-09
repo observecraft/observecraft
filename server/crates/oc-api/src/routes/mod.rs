@@ -843,6 +843,7 @@ use crate::state::AppState;
         status_pages::create_notice,
         status_pages::update_notice,
         status_pages::delete_notice,
+        status_pages::monitor_components,
         status_pages::get_public,
         synthetics::locations,
         synthetics::search,
@@ -1725,6 +1726,7 @@ pub fn router() -> Router<AppState> {
             get(status_pages::get_one).put(status_pages::update).delete(status_pages::delete),
         )
         .route("/api/v1/status-pages/{id}/notices", post(status_pages::create_notice))
+        .route("/api/v1/monitors/{id}/status-page-components", get(status_pages::monitor_components))
         .route(
             "/api/v1/status-pages/{id}/notices/{notice_id}",
             axum::routing::delete(status_pages::delete_notice),
@@ -2995,11 +2997,11 @@ mod tests {
     }
 
     /// `LogAccess::org_background()` reads every log of the org: only the monitor engine's own
-    /// evaluation (and backfill, and the graph of its notification emails), the scorecards' per-service log counts and Cloud SIEM's detection
+    /// evaluation (and backfill, the replay filling status pages' history, and the graph of its notification emails), the scorecards' per-service log counts and Cloud SIEM's detection
     /// engine may use it, never to serve log events.
     #[test]
     fn unrestricted_log_access_is_only_for_background_jobs() {
-        const ALLOWED: &[(&str, usize)] = &[("monitors.rs", 3), ("scorecards.rs", 1), ("security_engine.rs", 1)];
+        const ALLOWED: &[(&str, usize)] = &[("monitors.rs", 4), ("scorecards.rs", 1), ("security_engine.rs", 1)];
         for (file, src) in server_sources() {
             if file == "../log_access.rs" {
                 continue;

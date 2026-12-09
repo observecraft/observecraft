@@ -1091,6 +1091,10 @@ async fn update_state(st: &AppState, t: &TestRow, run: &SyntheticRunDetail, at: 
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // A test monitor linked to status page components declares incidents like the others.
+    if let Err(e) = super::status_pages::after_evaluation(st, mid).await {
+        tracing::warn!(monitor = mid, error = %e, "status page incident handling failed");
+    }
     Ok(())
 }
 
