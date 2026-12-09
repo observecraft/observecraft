@@ -6,6 +6,8 @@ import { logFacets, logFields, logHistogram, logInsights, searchLogPage, suggest
 import type { LogEvent, LogInsight } from '../../api/types';
 import { TimePicker } from '../../components/shell/PageHeader';
 import { useTime } from '../../components/shell/TimeContext';
+import { ErrorState, Loading } from '../../components/ui/AsyncState';
+import { facetRange } from './facetRange';
 import { formatLogDate } from '../../lib/format';
 import { FacetPanel } from '../../components/facets/FacetPanel';
 import { QueryBar } from '../../components/query/QueryBar';
@@ -41,7 +43,7 @@ function downloadCsv(logs: LogEvent[]) {
 const ADDED_FACETS_KEY = 'oc.logs.addedFacets';
 
 export function LogExplorer() {
-  const { range, focus } = useTime();
+  const { range, focus, live } = useTime();
   // Deep links (e.g. Error Tracking → "View All Errors") seed the query via ?query=…
   const [params] = useSearchParams();
   const [query, setQuery] = useState(() => params.get('query') ?? '');
@@ -86,7 +88,8 @@ export function LogExplorer() {
   // Independent requests: the rows show as soon as the search returns, facets and insights when ready.
   const page = useQuery({ queryKey: ['logs', 'page', range, query], queryFn: () => searchLogPage({ range, query }), placeholderData: keepPreviousData });
   const histogram = useQuery({ queryKey: ['logs', 'histogram', range, query], queryFn: () => logHistogram({ range, query }), placeholderData: keepPreviousData });
-  const facets = useQuery({ queryKey: ['logs', 'facets', range, query, addedFacets], queryFn: () => logFacets({ range, query, facets: addedFacets }), placeholderData: keepPreviousData });
+  const counted = facetRange(range, live);
+  const facets = useQuery({ queryKey: ['logs', 'facets', counted, query, addedFacets], queryFn: () => logFacets({ range: counted, query, facets: addedFacets }), placeholderData: keepPreviousData });
   const insights = useQuery({ queryKey: ['logs', 'insights', range, query], queryFn: () => logInsights({ range, query }), placeholderData: keepPreviousData });
 
   const terms = useMemo(() => parseQuery(query), [query]);
@@ -138,7 +141,12 @@ export function LogExplorer() {
         </div>
 
         <div className="log-body">
-          {showFacets && facets.data && <FacetPanel facets={facets.data} terms={terms} onChange={setTerms} addable={{ load: () => logFields({ range, query }), onAdd: addFacet }} />}
+          {showFacets &&
+            (facets.data ? (
+              <FacetPanel facets={facets.data} terms={terms} onChange={setTerms} addable={{ load: () => logFields({ range, query }), onAdd: addFacet }} />
+            ) : (
+              <aside className="facets">{facets.isError ? <ErrorState error={facets.error} onRetry={() => facets.refetch()} /> : <Loading label="Counting facets…" />}</aside>
+            ))}
 
           <div className="log-results">
             <InsightsPanel insights={insights.data ?? []} onPick={pickInsight} />
