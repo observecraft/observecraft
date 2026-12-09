@@ -3,9 +3,12 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, Building2, Check, ChevronRight, Globe, GripVertical, Mail, Plus, RadioTower, Trash2, X } from 'lucide-react';
 import { checkLogoUrl, checkSlug, currentComponents, groupComponents, MAX_SLUG_CHARS, overallStatus, slugify } from '../../api/statusPages/status';
 import {
+  PREFILL_DAYS,
   VISIBILITY_LABEL,
   VISUALIZATION_LABEL,
+  type ComponentMonitor,
   type ComponentStatus,
+  type HistorySegment,
   type PublicStatusPage,
   type StatusPageDetail,
   type StatusPageInput,
@@ -14,17 +17,22 @@ import {
 } from '../../api/statusPages/types';
 import { BrandLogo } from '../../components/brand/BrandLogo';
 import { ErrorState, Loading } from '../../components/ui/AsyncState';
+import { ComponentMonitors, MonitorsToggle } from './ComponentMonitors';
 import { useStatusPage, useStatusPageMutations } from './queries';
 import { StatusPageView } from './StatusPageView';
 import '../settings/settings.css';
 
-/** A component in the editor; `id` and `createdAt` are kept for components the page already has. */
+/** A component in the editor; `id`, `createdAt` and the monitors' history are kept for components the page already has. */
 interface Comp {
   key: string;
   id?: string;
   name: string;
   status: ComponentStatus;
   createdAt?: number | null;
+  monitors: ComponentMonitor[];
+  alertImpact: ComponentStatus;
+  history?: HistorySegment[];
+  historySince?: number | null;
 }
 
 /** The editor's top level: components, and groups holding components. */
@@ -37,7 +45,17 @@ const STEPS = ['Type', 'Settings', 'Components'] as const;
 /** The page's components as editor items: groups in the order they first appear. */
 function toItems(page?: StatusPageDetail): Item[] {
   return groupComponents(page?.components ?? []).flatMap((g): Item[] => {
-    const comps = g.components.map((c) => ({ key: c.id, id: c.id, name: c.name, status: c.status, createdAt: c.createdAt }));
+    const comps = g.components.map((c) => ({
+      key: c.id,
+      id: c.id,
+      name: c.name,
+      status: c.status,
+      createdAt: c.createdAt,
+      monitors: c.monitors,
+      alertImpact: c.alertImpact,
+      history: c.history,
+      historySince: c.historySince,
+    }));
     return g.group ? [{ kind: 'group', key: key(), name: g.group, children: comps }] : comps.map((c) => ({ kind: 'component', ...c }));
   });
 }
@@ -71,6 +89,8 @@ function Editor({ page }: { page?: StatusPageDetail }) {
   const [slack, setSlack] = useState(page?.slackSubscriptions ?? true);
   const [visualization, setVisualization] = useState<StatusPageVisualization>(page?.visualization ?? 'bars_and_uptime');
   const [items, setItems] = useState<Item[]>(() => toItems(page));
+  const [autoNotice, setAutoNotice] = useState(page?.autoNotice ?? false);
+  const [prefillDays, setPrefillDays] = useState(page ? 0 : 30);
 
   const shownSlug = slugEdited ? slug : slugify(name);
   const slugError = shownSlug ? checkSlug(shownSlug) : null;
@@ -90,14 +110,27 @@ function Editor({ page }: { page?: StatusPageDetail }) {
     emailSubscriptions: email,
     slackSubscriptions: slack,
     visualization,
-    components: flat.map((c) => ({ id: c.id, name: c.name.trim(), group: c.group, status: c.status })),
+    components: flat.map((c) => ({ id: c.id, name: c.name.trim(), group: c.group, status: c.status, monitors: c.monitors.map((m) => m.id), alertImpact: c.alertImpact })),
+    autoNotice,
+    prefillDays: flat.some((c) => c.monitors.length) ? prefillDays : 0,
   });
+  const followsMonitors = flat.some((c) => c.monitors.length > 0);
   const submit = () =>
     page ? update.mutate({ id: page.id, input: input() }, { onSuccess: (d) => navigate(`/status-pages/${d.id}`) }) : create.mutate(input(), { onSuccess: (d) => navigate(`/status-pages/${d.id}`) });
 
   // The preview: the page as its visitors will see it, with the notices it already has.
   const components = currentComponents(
-    flat.map((c) => ({ id: c.id ?? c.key, name: c.name.trim(), group: c.group, status: c.status, createdAt: c.createdAt === undefined ? Date.now() : c.createdAt })),
+    flat.map((c) => ({
+      id: c.id ?? c.key,
+      name: c.name.trim(),
+      group: c.group,
+      status: c.status,
+      createdAt: c.createdAt === undefined ? Date.now() : c.createdAt,
+      monitors: c.monitors,
+      alertImpact: c.alertImpact,
+      history: c.history ?? [],
+      historySince: c.historySince ?? null,
+    })),
     page?.notices ?? [],
   );
   const preview: PublicStatusPage = {
@@ -222,6 +255,29 @@ function Editor({ page }: { page?: StatusPageDetail }) {
                 </p>
                 <ComponentsEditor items={items} setItems={setItems} />
                 {duplicate && <p className="form-error">Component &apos;{duplicate}&apos; appears twice</p>}
+                <div className="stp-field">
+                  <span className="stp-field-label stp-field-label-lg">Monitors</span>
+                  <span className="stp-field-help">
+                    Link monitors to a component and its status follows them: a warning makes it degraded, an alert makes it out and declares an incident (one per alert, kept open until your
+                    responders resolve it).
+                  </span>
+                  <div className="stp-toggles">
+                    <Toggle label="Open a notice on this page when a monitor declares an incident" icon={null} checked={autoNotice} onChange={setAutoNotice} />
+                  </div>
+                  {followsMonitors && (
+                    <label className="stp-prefill">
+                      <span>{page ? 'Fill history of newly linked monitors' : 'Fill history from the monitors'}</span>
+                      <select value={prefillDays} onChange={(e) => setPrefillDays(Number(e.target.value))}>
+                        {PREFILL_DAYS.map((d) => (
+                          <option key={d} value={d}>
+                            {d ? `Last ${d} days` : 'No'}
+                          </option>
+                        ))}
+                      </select>
+                      <span className="stp-field-help">Replays monitors younger than that over their data, so the uptime bars show those days. Days without data stay grey.</span>
+                    </label>
+                  )}
+                </div>
                 <label className="stp-field stp-visualization">
                   <span className="stp-field-label stp-field-label-lg">Visualization Type</span>
                   <select value={visualization} onChange={(e) => setVisualization(e.target.value as StatusPageVisualization)}>
@@ -316,8 +372,27 @@ function Toggle({ label, icon, checked, onChange }: { label: string; icon: React
 function ComponentsEditor({ items, setItems }: { items: Item[]; setItems: (f: (items: Item[]) => Item[]) => void }) {
   // The row being named: a new or renamed component or group, by key.
   const [editing, setEditing] = useState<string | null>(null);
+  // The component whose monitors are open, by key.
+  const [linking, setLinking] = useState<string | null>(null);
+  const setMonitors = (k: string, monitors: ComponentMonitor[], alertImpact: ComponentStatus) =>
+    setItems((xs) =>
+      xs.map((x) =>
+        x.key === k && x.kind === 'component'
+          ? { ...x, monitors, alertImpact }
+          : x.kind === 'group'
+            ? { ...x, children: x.children.map((c) => (c.key === k ? { ...c, monitors, alertImpact } : c)) }
+            : x,
+      ),
+    );
+  // A component's row with its monitors toggle, and their editor when open.
+  const componentRow = (c: Comp, i: number, count: number, onMove: (by: number) => void) => (
+    <div key={c.key} className="stp-comp-with-monitors">
+      {row(c, 'Component name', i, count, onMove, <MonitorsToggle count={c.monitors.length} open={linking === c.key} onClick={() => setLinking(linking === c.key ? null : c.key)} />)}
+      {linking === c.key && <ComponentMonitors monitors={c.monitors} alertImpact={c.alertImpact} onChange={(m, impact) => setMonitors(c.key, m, impact)} />}
+    </div>
+  );
   const addComponent = (groupKey?: string) => {
-    const c: Comp = { key: key(), name: '', status: 'operational' };
+    const c: Comp = { key: key(), name: '', status: 'operational', monitors: [], alertImpact: 'major_outage' };
     setItems((xs) => (groupKey ? xs.map((x) => (x.kind === 'group' && x.key === groupKey ? { ...x, children: [...x.children, c] } : x)) : [...xs, { kind: 'component', ...c }]));
     setEditing(c.key);
   };
@@ -386,12 +461,12 @@ function ComponentsEditor({ items, setItems }: { items: Item[]; setItems: (f: (i
     <div className="stp-comp-list">
       {items.map((it, i) =>
         it.kind === 'component' ? (
-          row(it, 'Component name', i, items.length, (by) => moveItem(i, by))
+          componentRow(it, i, items.length, (by) => moveItem(i, by))
         ) : (
           <div key={it.key} className="stp-comp-group">
             {row({ key: it.key, name: it.name }, 'Group name', i, items.length, (by) => moveItem(i, by), <span className="stp-comp-group-tag">Group</span>)}
             <div className="stp-comp-children">
-              {it.children.map((c, j) => row(c, 'Component name', j, it.children.length, (by) => moveChild(it.key, j, by)))}
+              {it.children.map((c, j) => componentRow(c, j, it.children.length, (by) => moveChild(it.key, j, by)))}
               <button type="button" className="link-btn stp-comp-add-child" onClick={() => addComponent(it.key)}>
                 <Plus size={14} /> Add Component
               </button>

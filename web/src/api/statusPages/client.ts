@@ -2,7 +2,7 @@
 // /status/<slug>. Outside live mode the in-browser mock (mock/statusPages.ts) answers.
 import { API_MODE, del, get, post, postTo, put } from '../http';
 import * as mock from '../mock/statusPages';
-import type { NoticeInput, NoticeUpdateInput, PublicStatusPage, StatusPageDetail, StatusPageInput, StatusPageSummary } from './types';
+import type { FollowingComponent, NoticeInput, NoticeUpdateInput, PublicStatusPage, StatusPageDetail, StatusPageInput, StatusPageSummary } from './types';
 
 export * from './types';
 
@@ -25,3 +25,7 @@ export const deleteStatusPageNotice = (id: string, noticeId: string): Promise<vo
 /** The read-only page at /status/<slug>; needs no sign-in for a public page. */
 export const getPublicStatusPage = (slug: string, signal?: AbortSignal): Promise<PublicStatusPage> =>
   live ? get('/api/v1/public/status-pages/{slug}', { slug }, signal) : mock.getPublicStatusPage(slug);
+
+/** The status page components that follow a monitor (its alerts make them out and declare incidents). */
+export const getMonitorStatusPageComponents = (id: number, signal?: AbortSignal): Promise<FollowingComponent[]> =>
+  live ? get('/api/v1/monitors/{id}/status-page-components', { id: String(id) }, signal) : mock.monitorStatusPageComponents(id);

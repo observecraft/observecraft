@@ -1039,3 +1039,135 @@
   align-items: center;
   gap: 8px;
 }
+
+/* ---------- components following monitors (editor) ---------- */
+.stp-comp-with-monitors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stp-mon-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.stp-mon-toggle.linked {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.stp-mon {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 24px;
+  padding: 10px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-muted);
+}
+
+.stp-mon select {
+  width: auto;
+  padding: 1px 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.stp-mon-list,
+.stp-mon-results {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stp-mon-list li,
+.stp-mon-results button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+}
+
+.stp-mon-list a {
+  flex: 1;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stp-mon-results button {
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.stp-mon-results button:hover {
+  background: var(--bg-hover);
+}
+
+.stp-mon-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-faint);
+}
+
+.stp-mon-search input {
+  flex: 1;
+}
+
+.stp-mon-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-nodata);
+}
+
+.stp-mon-dot.stp-mon-ok {
+  background: var(--status-ok);
+}
+
+.stp-mon-dot.stp-mon-warn {
+  background: var(--status-warn);
+}
+
+.stp-mon-dot.stp-mon-alert {
+  background: var(--status-error);
+}
+
+.stp-prefill {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.stp-prefill select {
+  width: auto;
+}
+
+.stp-prefill .stp-field-help {
+  flex-basis: 100%;
+}
+
+.stp-component-follows {
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+}

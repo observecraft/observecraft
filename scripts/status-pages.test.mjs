@@ -204,3 +204,68 @@ test('days before a component existed have no data and do not count toward uptim
 test('visualization labels', () => {
   assert.deepEqual(Object.keys(types.VISUALIZATION_LABEL), ['bars_and_uptime', 'bars', 'names']);
 });
+
+const monitorsMock = await import('../web/src/api/mock/monitors.ts');
+const monitorsWith = (statuses) =>
+  monitorsMock.searchMonitors({ query: '', statuses, muted: [], priorities: [], types: [], drafts: [false], recipients: [], creators: [], teams: [], limit: 100, offset: 0, sort: null }).monitors;
+
+test('monitors: an alert makes a component its alert impact, a warning degraded, no data nothing', () => {
+  assert.equal(status.monitorImpact('alert', 'partial_outage'), 'partial_outage');
+  assert.equal(status.monitorImpact('warn', 'major_outage'), 'degraded_performance');
+  assert.equal(status.monitorImpact('ok', 'major_outage'), 'operational');
+  assert.equal(status.monitorImpact('nodata', 'major_outage'), 'operational');
+  const base = { id: 'c_api', name: 'API', group: 'app1', status: 'operational', createdAt: null, history: [], historySince: null };
+  const [api, ui] = status.currentComponents(
+    [
+      { ...base, alertImpact: 'partial_outage', monitors: [{ id: 1, name: 'API errors', status: 'alert' }] },
+      { ...base, id: 'c_ui', name: 'UI', alertImpact: 'major_outage', monitors: [{ id: 2, name: 'UI test', status: 'warn' }] },
+    ],
+    [],
+  );
+  assert.deepEqual([api.currentStatus, ui.currentStatus], ['partial_outage', 'degraded_performance']);
+});
+
+test("uptime: the monitors' history counts like the notices", () => {
+  const history = [{ from: TODAY + HOUR, to: TODAY + 3 * HOUR, impact: 'major_outage' }];
+  const days = status.uptimeDays('checkout', [], NOW, status.UPTIME_DAYS, null, history);
+  assert.equal(days.at(-1).status, 'major_outage');
+  assert.equal(days.at(-1).downMs, 2 * HOUR);
+  // Overlapping with a notice's outage: counted once.
+  const n = { startedAt: TODAY + 2 * HOUR, resolvedAt: TODAY + 4 * HOUR, impacts: [], updates: [update(TODAY + 2 * HOUR, 'investigating', [impact('checkout', 'partial_outage')])] };
+  assert.equal(status.uptimeDays('checkout', [n], NOW, status.UPTIME_DAYS, null, history).at(-1).downMs, 3 * HOUR);
+});
+
+test('mock: components follow monitors, the public page hides them, unknown monitors are refused', async () => {
+  const [alerting] = monitorsWith(['alert']);
+  assert.ok(alerting, 'the mock has an alerting monitor');
+  const page = await mock.createStatusPage({
+    name: 'App1',
+    slug: 'app1-monitors-test',
+    visibility: 'public',
+    autoNotice: true,
+    prefillDays: 30,
+    components: [
+      { name: 'API', group: 'app1', monitors: [alerting.id], alertImpact: 'partial_outage' },
+      { name: 'DB', group: 'app1' },
+    ],
+  });
+  assert.equal(page.autoNotice, true);
+  const [api, db] = page.components;
+  assert.deepEqual(
+    api.monitors.map((m) => [m.id, m.status]),
+    [[alerting.id, 'alert']],
+  );
+  assert.equal(api.currentStatus, 'partial_outage');
+  assert.equal(api.alertImpact, 'partial_outage');
+  assert.ok(api.historySince != null && api.historySince <= Date.now() - 29 * DAY, 'prefill starts the history 30 days back');
+  assert.deepEqual([db.monitors, db.currentStatus, db.alertImpact], [[], 'operational', 'major_outage']);
+  const pub = await mock.getPublicStatusPage('app1-monitors-test');
+  assert.ok(pub.components.every((c) => c.monitors.length === 0));
+  assert.equal(pub.components[0].currentStatus, 'partial_outage');
+  await assert.rejects(mock.createStatusPage({ name: 'X', slug: 'x-monitors-test', visibility: 'public', components: [{ name: 'API', monitors: [987654] }] }), /Monitor 987654 doesn't exist/);
+  assert.deepEqual(
+    (await mock.monitorStatusPageComponents(alerting.id)).map((c) => [c.pageName, c.componentName, c.alertImpact]),
+    [['App1', 'API', 'partial_outage']],
+  );
+  await mock.deleteStatusPage(page.id);
+});

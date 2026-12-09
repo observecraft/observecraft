@@ -24,7 +24,9 @@ import {
   Volume2,
   VolumeX,
   X,
+  RadioTower,
 } from 'lucide-react';
+import { getMonitorStatusPageComponents } from '../../api/statusPages/client';
 import type { MonitorDetail, MonitorEvent, MonitorStatus, StatusSegment } from '../../api/monitors/client';
 import { TimePicker } from '../../components/shell/PageHeader';
 import { TimeProvider, useTime } from '../../components/shell/TimeContext';
@@ -197,6 +199,7 @@ function StatusInner() {
           </div>
         )}
         {details && <DetailsPanel m={m} />}
+        <StatusPageComponents id={id} />
         {m.syntheticTestId && (
           <div className="mon-muted-banner">
             This monitor alerts for a synthetic test; its message, tags and alert conditions are edited with the test.
@@ -773,5 +776,17 @@ function Troubleshooting({ m }: { m: MonitorDetail }) {
         </ul>
       )}
     </section>
+  );
+}
+
+/** The status page components following the monitor: its alerts make them out and declare an incident. */
+function StatusPageComponents({ id }: { id: number }) {
+  const q = useQuery({ queryKey: ['status-pages', 'monitor-components', id], queryFn: ({ signal }) => getMonitorStatusPageComponents(id, signal) });
+  if (!q.data?.length) return null;
+  return (
+    <div className="mon-muted-banner">
+      <RadioTower size={16} /> Status page components follow this monitor ({q.data.map((c) => `${c.componentName} on ${c.pageName}`).join(', ')}): its alerts declare an incident.
+      {q.data.length === 1 && <Link to={`/status-pages/${q.data[0].pageId}`}>View the status page</Link>}
+    </div>
   );
 }

@@ -16,6 +16,15 @@ export type NoticeUpdate = S['NoticeUpdate'];
 export type NoticeInput = S['NoticeInput'];
 export type NoticeUpdateInput = S['NoticeUpdateInput'];
 export type PublicStatusPage = S['PublicStatusPage'];
+export type ComponentMonitor = S['ComponentMonitor'];
+export type HistorySegment = S['HistorySegment'];
+export type FollowingComponent = S['FollowingComponent'];
+
+/** What a linked monitor's alert can make a component. */
+export const ALERT_IMPACTS: ComponentStatus[] = ['degraded_performance', 'partial_outage', 'major_outage'];
+/** Days of history a new page can fill from its monitors' data. */
+export const PREFILL_DAYS = [0, 7, 30, 60];
+export const MAX_COMPONENT_MONITORS = 20;
 
 /** Best to worst. */
 export const COMPONENT_STATUSES: ComponentStatus[] = ['operational', 'degraded_performance', 'partial_outage', 'major_outage'];

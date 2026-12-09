@@ -7,8 +7,13 @@
 //! pages to anyone and for internal pages only to signed-in members of the page's org; everyone
 //! else gets the same 404 as for a slug that doesn't exist.
 //!
-//! A component's current status is the worst of the status set on the page and the impacts of the
-//! notices still open on it; the page's overall status is the worst of its components.
+//! A component's current status is the worst of the status set on the page, the impacts of the
+//! notices still open on it and the state of the monitors it follows (an alert makes it its
+//! `alert_impact`, a warning degraded); the page's overall status is the worst of its components.
+//! Its uptime bars add its monitors' degraded and outage periods (`monitor_events`) to the notices';
+//! saving a page with `prefill_days` replays younger monitors over their data so the bars start
+//! with real history. A followed monitor's alert declares an incident ([`after_evaluation`], after
+//! every evaluation), kept open for its responders; pages with `auto_notice` also open a notice.
 
 use std::collections::{HashMap, HashSet};
 

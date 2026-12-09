@@ -6855,6 +6855,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/monitors/{id}/status-page-components": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The status page components that follow the monitor (its alerts make them out and declare incidents). */
+        get: operations["list_monitor_status_page_components"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/network/dns": {
         parameters: {
             query?: never;
@@ -14456,6 +14473,13 @@ export interface components {
         };
         /** @enum {string} */
         Comparator: "above" | "above_or_equal" | "below" | "below_or_equal";
+        /** @description A monitor a component follows. */
+        ComponentMonitor: {
+            /** Format: int64 */
+            id: number;
+            name: string;
+            status: components["schemas"]["MonitorStatus"];
+        };
         /**
          * @description Ordered from best to worst.
          * @enum {string}
@@ -17208,6 +17232,15 @@ export interface components {
             /** @description Traffic whose client or server has no value for the group-by tag (`N/A`). */
             showUnresolved?: boolean;
         };
+        /** @description A status page component that follows a monitor. */
+        FollowingComponent: {
+            /** @description What the monitor's alert makes the component. */
+            alertImpact: components["schemas"]["ComponentStatus"];
+            componentId: string;
+            componentName: string;
+            pageId: string;
+            pageName: string;
+        };
         Followup: {
             done: boolean;
             /** Format: int64 */
@@ -17810,6 +17843,14 @@ export interface components {
             count: number;
             /** Format: int64 */
             t: number;
+        };
+        /** @description A period the component's monitors made it degraded or out (epoch ms). */
+        HistorySegment: {
+            /** Format: int64 */
+            from: number;
+            impact: components["schemas"]["ComponentStatus"];
+            /** Format: int64 */
+            to: number;
         };
         HostContainer: {
             /**
@@ -24880,28 +24921,47 @@ export interface components {
             warn: number;
         };
         StatusPageComponent: {
+            alertImpact: components["schemas"]["ComponentStatus"];
             /**
              * Format: int64
              * @description When the component was added (epoch ms), if known: days before it have no uptime data.
              */
             createdAt?: number | null;
-            /** @description The worst of `status` and the impacts of the open notices. */
+            /** @description The worst of `status`, the impacts of the open notices and the state of its monitors. */
             currentStatus: components["schemas"]["ComponentStatus"];
             group?: string | null;
+            /** @description Its monitors' degraded and outage periods over the uptime bars' days, oldest first. */
+            history: components["schemas"]["HistorySegment"][];
+            /**
+             * Format: int64
+             * @description Since when its monitors have history (epoch ms), if earlier than the component: the bars start there.
+             */
+            historySince?: number | null;
             id: string;
+            /** @description The monitors it follows (none on the public page). */
+            monitors: components["schemas"]["ComponentMonitor"][];
             name: string;
             /** @description The status set on the page. */
             status: components["schemas"]["ComponentStatus"];
         };
         StatusPageComponentInput: {
+            /** @description Degraded performance, partial outage or major outage (the default). */
+            alertImpact?: components["schemas"]["ComponentStatus"];
             /** @description Components with the same group are shown together under it. */
             group?: string | null;
             /** @description The id of an existing component to keep (and its notice history); omit for a new one. */
             id?: string | null;
+            /**
+             * @description Monitors (ids) the component follows: an alert makes it `alertImpact`, a warning degraded, and an alert
+             *     declares an incident.
+             */
+            monitors?: number[];
             name: string;
             status?: components["schemas"]["ComponentStatus"];
         };
         StatusPageDetail: {
+            /** @description An incident a linked monitor declares also opens a notice on this page. */
+            autoNotice: boolean;
             components: components["schemas"]["StatusPageComponent"][];
             /**
              * Format: int64
@@ -24928,6 +24988,8 @@ export interface components {
             visualization: components["schemas"]["StatusPageVisualization"];
         };
         StatusPageInput: {
+            /** @description An incident a linked monitor declares also opens an `investigating` notice on this page. */
+            autoNotice?: boolean;
             /** @description In display order. */
             components?: components["schemas"]["StatusPageComponentInput"][];
             description?: string;
@@ -24936,6 +24998,12 @@ export interface components {
             /** @description An http(s) image URL shown in the header instead of the name; empty for none. */
             logoUrl?: string;
             name: string;
+            /**
+             * Format: int32
+             * @description Fill this many days (at most 60) of history of linked monitors that are younger, by replaying them over
+             *     their data, so a new page shows its past; not stored.
+             */
+            prefillDays?: number;
             slackSubscriptions?: boolean;
             /** @description 1–64 lowercase letters, digits and dashes (not first or last); unique across the instance. */
             slug: string;
@@ -41054,6 +41122,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MonitorHistory"];
+                };
+            };
+        };
+    };
+    list_monitor_status_page_components: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FollowingComponent"][];
                 };
             };
         };

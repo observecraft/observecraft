@@ -3,12 +3,13 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, Check, OctagonAlert } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { groupComponents, uptimeDays, uptimePercent, UPTIME_DAYS, worstStatus, type UptimeDay } from '../../api/statusPages/status';
+import { barsSince, groupComponents, uptimeDays, uptimePercent, UPTIME_DAYS, worstStatus, type UptimeDay } from '../../api/statusPages/status';
 import {
   COMPONENT_STATUS_LABEL,
   NOTICE_STATUS_LABEL,
   OVERALL_STATUS_LABEL,
   type ComponentStatus,
+  type HistorySegment,
   type NoticeImpact,
   type NoticeStatus,
   type StatusPageComponent,
@@ -64,9 +65,9 @@ function dayTitle(d: UptimeDay) {
   return `${date}: ${COMPONENT_STATUS_LABEL[d.status]}${d.downMs ? `, ${hours(d.downMs)} of outage` : ''}`;
 }
 
-/** One bar per UTC day of the last 60, from the notices' history; grey before the component existed. */
-export function UptimeBars({ componentId, notices, now, since }: { componentId: string; notices: StatusPageNotice[]; now: number; since?: number | null }) {
-  const days = uptimeDays(componentId, notices, now, UPTIME_DAYS, since);
+/** One bar per UTC day of the last 60, from the notices' and the monitors' history; grey before the component (or its monitors) existed. */
+export function UptimeBars({ componentId, notices, now, since, history }: { componentId: string; notices: StatusPageNotice[]; now: number; since?: number | null; history?: HistorySegment[] }) {
+  const days = uptimeDays(componentId, notices, now, UPTIME_DAYS, since, history);
   const pct = uptimePercent(days, now, since);
   return (
     <div className="stp-bars" role="img" aria-label={`${pct.toFixed(2)}% uptime over the last ${UPTIME_DAYS} days`}>
@@ -84,16 +85,19 @@ export function ComponentList({ components, notices, visualization = 'bars_and_u
   const row = (c: StatusPageComponent) => (
     <div key={c.id} className="stp-component">
       <div className="stp-component-head">
-        <span className="stp-component-name">{c.name}</span>
+        <span className="stp-component-name">
+          {c.name}
+          {c.monitors.length > 0 && <span className="stp-component-follows"> · follows {c.monitors.map((m) => m.name).join(', ')}</span>}
+        </span>
         <span className="stp-component-state">
           {visualization === 'bars_and_uptime' && (
-            <span className="stp-component-pct">{uptimePercent(uptimeDays(c.id, notices, now, UPTIME_DAYS, c.createdAt), now, c.createdAt).toFixed(2)}% uptime</span>
+            <span className="stp-component-pct">{uptimePercent(uptimeDays(c.id, notices, now, UPTIME_DAYS, barsSince(c), c.history), now, barsSince(c)).toFixed(2)}% uptime</span>
           )}
           {visualization === 'names' && <span className={`stp-text-${c.currentStatus}`}>{COMPONENT_STATUS_LABEL[c.currentStatus]}</span>}
           <StatusBadge status={c.currentStatus} />
         </span>
       </div>
-      {visualization !== 'names' && <UptimeBars componentId={c.id} notices={notices} now={now} since={c.createdAt} />}
+      {visualization !== 'names' && <UptimeBars componentId={c.id} notices={notices} now={now} since={barsSince(c)} history={c.history} />}
     </div>
   );
   return (
