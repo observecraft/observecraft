@@ -2036,7 +2036,7 @@ pub async fn search(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Js
 
 // ================================================================ side panel
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, ToSchema, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct KubeEvent {
     pub timestamp: i64,
@@ -2061,6 +2061,83 @@ pub struct KubeDetail {
     pub events: Vec<KubeEvent>,
 }
 
+/// An object events are about: its API kind, namespace ('' when cluster-scoped) and name.
+type EventObject = (String, String, String);
+
+/// The latest 200 events of a cluster's `objects` (by uid, or by kind, namespace and name), or of the whole cluster
+/// (None): the OpenTelemetry Collector's (`otel.k8s_events`) and the Datadog Agent's of the last 7 days
+/// (`otel.otel_events`, source `kubernetes`), newest first.
+async fn object_events(ch: &clickhouse::Client, cluster: &str, uids: &[String], objects: Option<&[EventObject]>) -> Result<Vec<KubeEvent>, clickhouse::error::Error> {
+    #[derive(clickhouse::Row, Deserialize)]
+    struct Ev {
+        ts: i64,
+        typ: String,
+        reason: String,
+        note: String,
+        kind: String,
+        name: String,
+        count: u32,
+    }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct DdEv {
+        ts: i64,
+        alert: String,
+        tags: String,
+        body: String,
+    }
+    const COLUMNS: &str = "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, Type AS typ, Reason AS reason, Note AS note, RegardingKind AS kind, RegardingName AS name, Count AS count FROM otel.k8s_events \
+         WHERE OrgId = {oc_org:String} AND Cluster = ?";
+    const DD_COLUMNS: &str = "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, LogAttributes['alert_type'] AS alert, LogAttributes['tags'] AS tags, Body AS body FROM otel.otel_events \
+         WHERE OrgId = {oc_org:String} AND TimestampTime > now() - INTERVAL 7 DAY AND LogAttributes['source_type_name'] = 'kubernetes' AND ResourceAttributes['k8s.cluster.name'] = ?";
+    let (otel, datadog) = match objects {
+        None => (
+            ch.query(&format!("{COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all::<Ev>().await?,
+            ch.query(&format!("{DD_COLUMNS} ORDER BY Timestamp DESC LIMIT 200")).bind(cluster).fetch_all::<DdEv>().await?,
+        ),
+        Some(objects) => {
+            let keys: Vec<String> = objects.iter().map(|(kind, ns, name)| format!("{kind}/{ns}/{name}")).collect();
+            (
+                ch.query(&format!("{COLUMNS} AND (RegardingUid IN ? OR concat(RegardingKind, '/', RegardingNamespace, '/', RegardingName) IN ?) ORDER BY Timestamp DESC LIMIT 200"))
+                    .bind(cluster)
+                    .bind(uids)
+                    .bind(&keys)
+                    .fetch_all::<Ev>()
+                    .await?,
+                ch.query(&format!(
+                    "{DD_COLUMNS} AND concat(extract(LogAttributes['tags'], '(?:^|,)kube_kind:([^,]*)'), '/', extract(LogAttributes['tags'], '(?:^|,)kube_namespace:([^,]*)'), '/', \
+                     extract(LogAttributes['tags'], '(?:^|,)kube_name:([^,]*)')) IN ? ORDER BY Timestamp DESC LIMIT 200"
+                ))
+                .bind(cluster)
+                .bind(&keys)
+                .fetch_all::<DdEv>()
+                .await?,
+            )
+        }
+    };
+    let mut events: Vec<KubeEvent> = otel
+        .into_iter()
+        .map(|e| KubeEvent { timestamp: e.ts, event_type: e.typ, reason: e.reason, message: e.note, object_kind: e.kind, object_name: e.name, count: e.count })
+        .chain(datadog.into_iter().flat_map(|e| datadog_events(e.ts, &e.alert, &e.tags, &e.body)))
+        .collect();
+    events.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
+    events.truncate(200);
+    Ok(events)
+}
+
+/// A Datadog Agent Kubernetes event as one event per reason: its body has a `<count> **<Reason>**: <message>` line
+/// per reason, its tags name the object (`kube_kind`, `kube_name`).
+fn datadog_events(ts: i64, alert: &str, tags: &str, body: &str) -> Vec<KubeEvent> {
+    let tag = |key: &str| tags.split(',').find_map(|t| t.strip_prefix(key)?.strip_prefix(':')).unwrap_or_default().to_string();
+    let event_type = if matches!(alert, "warning" | "error") { "Warning" } else { "Normal" };
+    body.lines()
+        .filter_map(|line| {
+            let (count, rest) = line.trim().split_once(' ')?;
+            let (reason, message) = rest.strip_prefix("**")?.split_once("**: ")?;
+            Some(KubeEvent { timestamp: ts, event_type: event_type.into(), reason: reason.into(), message: message.trim().into(), object_kind: tag("kube_kind"), object_name: tag("kube_name"), count: count.parse().ok()? })
+        })
+        .collect()
+}
+
 #[utoipa::path(get, path = "/api/v1/orchestration/resources/{uid}", operation_id = "get_orchestration_resource", params(("uid" = String, Path)), responses((status = 200, body = KubeDetail), (status = 404, body = crate::error::ErrorBody)), tag = "orchestration")]
 pub async fn detail(State(st): State<AppState>, OrgId(org): OrgId, Path(uid): Path<String>) -> ApiResult<KubeDetail> {
     let rows = inventory(&st, &org).await?;
@@ -2074,49 +2151,15 @@ pub async fn detail(State(st): State<AppState>, OrgId(org): OrgId, Path(uid): Pa
     }
     let related = related(&rows, &r);
 
-    // Events about the object and, for workloads and nodes, about their pods.
-    let mut uids: Vec<String> = vec![r.uid.clone()];
+    // Events about the object and, for workloads, about the objects related to it (owners and pods).
+    let mut about: Vec<&KubeResource> = vec![&r];
     if matches!(r.kind, Some(KubeKind::Deployments | KubeKind::ReplicaSets | KubeKind::DaemonSets | KubeKind::StatefulSets | KubeKind::Jobs | KubeKind::CronJobs)) {
-        uids.extend(related.iter().filter(|x| x.kind != Some(KubeKind::Services)).map(|x| x.uid.clone()));
+        about.extend(related.iter().filter(|x| x.kind != Some(KubeKind::Services)));
     }
-    #[derive(clickhouse::Row, Deserialize)]
-    struct Ev {
-        ts: i64,
-        typ: String,
-        reason: String,
-        note: String,
-        kind: String,
-        name: String,
-        count: u32,
-    }
-    let events = if r.kind == Some(KubeKind::Clusters) {
-        st.ch(&org)
-            .query(
-                "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, Type AS typ, Reason AS reason, Note AS note, RegardingKind AS kind, RegardingName AS name, Count AS count \
-                 FROM otel.k8s_events WHERE OrgId = {oc_org:String} AND Cluster = ? ORDER BY Timestamp DESC LIMIT 200",
-            )
-            .bind(&r.cluster)
-            .fetch_all::<Ev>()
-            .await?
-    } else {
-        st.ch(&org)
-            .query(
-                "SELECT toUnixTimestamp64Milli(Timestamp) AS ts, Type AS typ, Reason AS reason, Note AS note, RegardingKind AS kind, RegardingName AS name, Count AS count \
-                 FROM otel.k8s_events WHERE OrgId = {oc_org:String} AND Cluster = ? AND (RegardingUid IN ? OR (RegardingKind = ? AND RegardingName = ? AND RegardingNamespace = ?)) \
-                 ORDER BY Timestamp DESC LIMIT 200",
-            )
-            .bind(&r.cluster)
-            .bind(&uids)
-            .bind(r.kind.and_then(KubeKind::api_kind).unwrap_or_default())
-            .bind(&r.name)
-            .bind(r.namespace.clone().unwrap_or_default())
-            .fetch_all::<Ev>()
-            .await?
-    };
-    let events = events
-        .into_iter()
-        .map(|e| KubeEvent { timestamp: e.ts, event_type: e.typ, reason: e.reason, message: e.note, object_kind: e.kind, object_name: e.name, count: e.count })
-        .collect();
+    let uids: Vec<String> = about.iter().map(|x| x.uid.clone()).collect();
+    let objects: Vec<EventObject> =
+        about.iter().filter_map(|x| Some((x.kind.and_then(KubeKind::api_kind)?.to_string(), x.namespace.clone().unwrap_or_default(), x.name.clone()))).collect();
+    let events = object_events(&st.ch(&org), &r.cluster, &uids, (r.kind != Some(KubeKind::Clusters)).then_some(objects.as_slice())).await?;
     Ok(Json(KubeDetail { resource: r, manifest, related, events }))
 }
 
@@ -2420,6 +2463,54 @@ mod tests {
         assert!(row("billing").matches(&parse_query("source:none")));
         assert!(row("order-service").matches(&parse_query("source:argocd")));
         assert!(!row("order-service").matches(&parse_query("source:none")));
+    }
+
+    /// The Datadog Agent bundles an object's events in one event: a line per reason, with its count.
+    #[test]
+    fn datadog_kubernetes_events_become_one_event_per_reason() {
+        let tags = "kube_cluster_name:shop-prod,kube_kind:Pod,kube_name:order-service-7d9f-x2k4p,kube_namespace:shop,source_component:kubelet";
+        let body = "%%% \n2 **Pulled**: Container image \"order-service:1.4\" already present\n 1 **BackOff**: Back-off restarting failed container\n \n _Events emitted by the kubelet seen at 2026-12-09 07:54:24 +0000 UTC since 2026-12-08 14:08:49 +0000 UTC_ \n\n %%%";
+        let got = datadog_events(1_000, "warning", tags, body);
+        let ev = |reason: &str, message: &str, count| KubeEvent {
+            timestamp: 1_000,
+            event_type: "Warning".into(),
+            reason: reason.into(),
+            message: message.into(),
+            object_kind: "Pod".into(),
+            object_name: "order-service-7d9f-x2k4p".into(),
+            count,
+        };
+        assert_eq!(got, vec![ev("Pulled", "Container image \"order-service:1.4\" already present", 2), ev("BackOff", "Back-off restarting failed container", 1)]);
+        assert_eq!(datadog_events(1_000, "info", tags, body)[0].event_type, "Normal");
+        assert!(datadog_events(1_000, "info", tags, "%%% \n no event lines \n %%%").is_empty());
+    }
+
+    /// Clusters running the Datadog Agent send their events as Datadog events (`otel.otel_events`), not to
+    /// `otel.k8s_events`: the panel shows those about the object in its cluster. Needs OC_TEST_CLICKHOUSE_URL.
+    #[tokio::test]
+    async fn the_panel_reads_the_datadog_agents_events_of_the_object() {
+        let Some(live) = crate::test_support::live_clickhouse().await else { return };
+        let org = format!("k8s-events-{}-{}", std::process::id(), now_ms());
+        let insert = |cluster: &str, kind: &str, ns: &str, name: &str, reason: &str| {
+            live.client
+                .query(
+                    "INSERT INTO otel.otel_events (Timestamp, Body, ResourceAttributes, LogAttributes) VALUES (now64(9), ?, map('oc.org_id', ?, 'k8s.cluster.name', ?), \
+                     map('source_type_name', 'kubernetes', 'alert_type', 'warning', 'tags', ?))",
+                )
+                .bind(format!("%%% \n3 **{reason}**: {reason} happened\n %%%"))
+                .bind(&org)
+                .bind(cluster)
+                .bind(format!("kube_cluster_name:{cluster},kube_kind:{kind},kube_name:{name},kube_namespace:{ns}"))
+        };
+        insert("shop-prod", "Pod", "shop", "order-service-1", "BackOff").execute().await.unwrap();
+        insert("shop-prod", "Pod", "shop", "billing-1", "Pulled").execute().await.unwrap();
+        insert("shop-staging", "Pod", "shop", "order-service-1", "Created").execute().await.unwrap();
+        let ch = live.client.clone().with_setting("param_oc_org", &org);
+        let pod = ("Pod".to_string(), "shop".to_string(), "order-service-1".to_string());
+        let got = object_events(&ch, "shop-prod", &[], Some(&[pod])).await.unwrap();
+        assert_eq!(got.iter().map(|e| (e.reason.as_str(), e.count)).collect::<Vec<_>>(), vec![("BackOff", 3)]);
+        let cluster = object_events(&ch, "shop-prod", &[], None).await.unwrap();
+        assert_eq!(cluster.len(), 2, "the cluster's own events, not the other cluster's");
     }
 
     fn inventory_of(objects: Vec<KubeObject>) -> Inventory {
