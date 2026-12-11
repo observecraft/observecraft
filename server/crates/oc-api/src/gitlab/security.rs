@@ -12,8 +12,11 @@
 //!   vulnerabilities (`cs_dependency_findings`) and the libraries (`cs_libraries`, source `gitlab`). Container
 //!   scanning and the dynamic scanners (DAST, fuzzing) are left out: their findings are about images and running
 //!   apps, not the repository, and Cloud Security's image vulnerabilities are computed from SBOMs × advisories.
-//! - GitLab's state carries over: dismissed → muted (with GitLab's reason), resolved → resolved. A complete import
-//!   resolves the project's GitLab findings it no longer lists.
+//! - GitLab's state carries over: dismissed → muted (with GitLab's reason), resolved → resolved, and detected or
+//!   confirmed but `resolvedOnDefaultBranch` (its last default-branch pipeline no longer found it; GitLab keeps it
+//!   detected until someone resolves it) → resolved, [`NO_LONGER_DETECTED`], reopened if found again. `last_seen`
+//!   is when a finding was last detected. A complete import resolves the project's GitLab findings it no longer
+//!   lists.
 
 use std::sync::Arc;
 
@@ -42,11 +45,14 @@ const MAX_DEPENDENCY_PAGES: usize = 10;
 /// GitLab's GraphQL query: the project, its default branch and a page of its vulnerabilities, every state.
 pub const VULNERABILITIES_QUERY: &str = "query($fullPath: ID!, $first: Int!, $after: String) { project(fullPath: $fullPath) { id fullPath webUrl repository { rootRef } \
 vulnerabilities(first: $first, after: $after, state: [DETECTED, CONFIRMED, DISMISSED, RESOLVED]) { pageInfo { hasNextPage endCursor } nodes { \
-id title description severity state reportType solution webUrl detectedAt dismissedAt resolvedAt dismissalReason scanner { externalId name vendor } \
+id title description severity state resolvedOnDefaultBranch reportType solution webUrl detectedAt dismissedAt resolvedAt dismissalReason scanner { externalId name vendor } \
 primaryIdentifier { externalType externalId name url } identifiers { externalType externalId name url } location { __typename \
 ... on VulnerabilityLocationSast { file startLine } ... on VulnerabilityLocationSecretDetection { file startLine } \
 ... on VulnerabilityLocationDependencyScanning { file dependency { package { name } version } } \
 ... on VulnerabilityLocationContainerScanning { image operatingSystem dependency { package { name } version } } } } } } }";
+
+/// The reason of a finding GitLab still lists but its last default-branch pipeline no longer found.
+pub const NO_LONGER_DETECTED: &str = "No longer detected on the default branch";
 
 /// The query's variables for a page.
 pub fn variables(full_path: &str, after: Option<&str>) -> Value {
@@ -222,14 +228,22 @@ pub fn parse_vulnerability(n: &Value) -> Option<GitlabVuln> {
     let solution = s(&n["solution"]);
     let file = s(&loc["file"]);
     let state = n["state"].as_str().unwrap_or("DETECTED").to_ascii_lowercase();
-    let resolved_at = if state == "resolved" { ts(&n["resolvedAt"]).or(Some(0)) } else { None };
+    // GitLab keeps what its last default-branch pipeline no longer found as detected until someone resolves it.
+    let gone = matches!(state.as_str(), "detected" | "confirmed") && n["resolvedOnDefaultBranch"].as_bool() == Some(true);
+    let resolved_at = if state == "resolved" { ts(&n["resolvedAt"]).or(Some(0)) } else if gone { Some(0) } else { None };
     Some(GitlabVuln {
         kind,
         rule_id: primary["externalId"].as_str().filter(|x| !x.is_empty()).map(str::to_string).unwrap_or_else(|| s(&n["title"])),
         title: s(&n["title"]),
         description: s(&n["description"]),
         severity: severity(n["severity"].as_str().unwrap_or_default()).into(),
-        reason: if state == "dismissed" { dismissal_reason(n["dismissalReason"].as_str().unwrap_or_default()) } else { String::new() },
+        reason: if state == "dismissed" {
+            dismissal_reason(n["dismissalReason"].as_str().unwrap_or_default())
+        } else if gone {
+            NO_LONGER_DETECTED.into()
+        } else {
+            String::new()
+        },
         state,
         url: s(&n["webUrl"]),
         identifiers: ids.iter().filter_map(|i| i["externalId"].as_str()).filter(|x| !x.is_empty()).map(str::to_string).collect(),
@@ -367,7 +381,8 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
                  ON CONFLICT (org_id, id) DO UPDATE SET tool = EXCLUDED.tool, repository = EXCLUDED.repository, branch = EXCLUDED.branch, ecosystem = EXCLUDED.ecosystem, \
                  package = EXCLUDED.package, version = EXCLUDED.version, file = EXCLUDED.file, advisory_id = EXCLUDED.advisory_id, aliases = EXCLUDED.aliases, title = EXCLUDED.title, \
                  description = EXCLUDED.description, severity = EXCLUDED.severity, cwes = EXCLUDED.cwes, solution = EXCLUDED.solution, fixed = EXCLUDED.fixed, url = EXCLUDED.url, \
-                 upstream_state = EXCLUDED.upstream_state, upstream_reason = EXCLUDED.upstream_reason, last_seen = now(), \
+                 upstream_state = EXCLUDED.upstream_state, upstream_reason = EXCLUDED.upstream_reason, \
+                 last_seen = CASE WHEN EXCLUDED.resolved_at IS NULL THEN now() ELSE cs_dependency_findings.last_seen END, \
                  resolved_at = CASE WHEN EXCLUDED.resolved_at IS NULL THEN NULL ELSE COALESCE(cs_dependency_findings.resolved_at, EXCLUDED.resolved_at) END",
             )
             .bind(org)
@@ -420,7 +435,8 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
              CASE WHEN $18::double precision IS NULL THEN NULL WHEN $18 > 0 THEN to_timestamp($18 / 1000) ELSE now() END) \
              ON CONFLICT (org_id, id) DO UPDATE SET kind = EXCLUDED.kind, tool = EXCLUDED.tool, rule_id = EXCLUDED.rule_id, severity = EXCLUDED.severity, message = EXCLUDED.message, \
              repository = EXCLUDED.repository, branch = EXCLUDED.branch, file = EXCLUDED.file, line = EXCLUDED.line, url = EXCLUDED.url, upstream_state = EXCLUDED.upstream_state, \
-             upstream_reason = EXCLUDED.upstream_reason, identifiers = EXCLUDED.identifiers, last_seen = now(), \
+             upstream_reason = EXCLUDED.upstream_reason, identifiers = EXCLUDED.identifiers, \
+             last_seen = CASE WHEN EXCLUDED.resolved_at IS NULL THEN now() ELSE cs_findings.last_seen END, \
              resolved_at = CASE WHEN EXCLUDED.resolved_at IS NULL THEN NULL ELSE COALESCE(cs_findings.resolved_at, EXCLUDED.resolved_at) END",
         )
         .bind(org)
@@ -681,6 +697,22 @@ mod tests {
         assert_eq!((v.state.as_str(), v.resolved_at), ("resolved", Some(parse_time("2026-10-20T10:00:00Z"))));
     }
 
+    /// GitLab keeps a vulnerability its last default-branch pipeline no longer found as detected until someone
+    /// resolves it; only `resolvedOnDefaultBranch` tells. It is closed here, with that reason, and reopens if found
+    /// again.
+    #[test]
+    fn vulnerabilities_gone_from_the_default_branch_are_closed() {
+        let mut data = fixtures::vulnerabilities_page(false, "c1");
+        let nodes = data.pointer_mut("/project/vulnerabilities/nodes").unwrap().as_array_mut().unwrap();
+        let node = nodes.iter_mut().find(|n| n["id"].as_str().is_some_and(|id| id.ends_with("/7001"))).unwrap();
+        node["resolvedOnDefaultBranch"] = json!(true);
+        let v = parse_vulnerability(node).unwrap();
+        assert_eq!((v.state.as_str(), v.resolved_at, v.reason.as_str()), ("detected", Some(0), "No longer detected on the default branch"));
+        node["resolvedOnDefaultBranch"] = json!(false);
+        assert_eq!(parse_vulnerability(node).unwrap().resolved_at, None, "found again: open");
+        assert!(VULNERABILITIES_QUERY.contains("resolvedOnDefaultBranch"));
+    }
+
     #[test]
     fn container_findings_are_recognised_to_be_left_out() {
         let v = by_id(&page().1, "7006");
@@ -795,6 +827,25 @@ mod tests {
         assert_eq!(state("7001").await.map(|s| s.2), Some(true));
         assert_eq!(state("7004").await.map(|s| s.2), Some(true));
         assert_eq!(state("7003").await, Some(("detected".into(), String::new(), false)));
+        // 7002 is gone from the default branch: closed, and no longer "seen". Found again: reopened and seen.
+        sqlx::query("UPDATE cs_findings SET last_seen = now() - interval '30 days' WHERE org_id = $1").bind(&org).execute(&st.postgres).await.unwrap();
+        let seen_recently = |id: &str| {
+            let id = finding_id(base, id);
+            let org = org.clone();
+            async move { sqlx::query_scalar::<_, bool>("SELECT last_seen > now() - interval '1 day' FROM cs_findings WHERE org_id = $1 AND id = $2").bind(&org).bind(&id).fetch_one(&st.postgres).await.unwrap() }
+        };
+        let mut gone = later.clone();
+        for v in gone.iter_mut().filter(|v| v.external_id == "7002") {
+            v.resolved_at = Some(0);
+            v.reason = "No longer detected on the default branch".into();
+        }
+        store_import(st, &org, base, &ProjectImport { vulns: gone, ..imp.clone() }).await.unwrap();
+        assert_eq!(state("7002").await.map(|s| (s.1, s.2)), Some(("No longer detected on the default branch".into(), true)));
+        assert!(!seen_recently("7002").await, "last seen is when it was last detected");
+        assert!(seen_recently("7003").await);
+        store_import(st, &org, base, &ProjectImport { vulns: later.clone(), ..imp.clone() }).await.unwrap();
+        assert_eq!(state("7002").await.map(|s| s.2), Some(false));
+        assert!(seen_recently("7002").await);
         // A partial import closes nothing.
         store_import(st, &org, base, &ProjectImport { vulns: vec![], complete: false, ..imp.clone() }).await.unwrap();
         assert_eq!(state("7003").await.map(|s| s.2), Some(false));
