@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.31.1](https://github.com/observecraft/observecraft/compare/v0.31.0...v0.31.1) (2026-12-11)
+
+
+### Bug fixes
+
+* **code-security:** close GitLab vulnerabilities its default branch no longer has ([6ebbb86](https://github.com/observecraft/observecraft/commit/6ebbb8658bf64f2656fd1b71d5cc75fad8ecf079))
+* **metrics:** re-roll late buckets in place instead of rewinding the rollups ([dc7929f](https://github.com/observecraft/observecraft/commit/dc7929fee9e972a094263224e8e7d6156ddb5458))
+
 ## [0.31.0](https://github.com/observecraft/observecraft/compare/v0.30.0...v0.31.0) (2026-12-09)
 
 
