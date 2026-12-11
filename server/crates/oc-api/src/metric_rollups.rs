@@ -17,9 +17,11 @@
 //! written, 0 = the install's default), as the samples do.
 //!
 //! Arrival markers in ClickHouse record ingestion time as well as the sample's bucket. Before
-//! advancing rollups, scan settled arrival minutes and rewind both tiers for late samples. The
-//! scan cursor and rewinds commit together, so a crash cannot acknowledge a repair before it is
-//! scheduled. Markers expire after 30 days; a longer worker outage requires an explicit rebuild.
+//! advancing rollups, scan settled arrival minutes and re-roll, in place, the closed buckets (and
+//! their hours) late samples landed in; progress never moves back, so a Kafka partition replayed
+//! hours late costs one re-roll of what it delivers. The scan cursor moves only after the re-rolls,
+//! so a crash cannot acknowledge a repair that didn't happen. Markers expire after 30 days; a longer
+//! worker outage requires an explicit rebuild.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -268,12 +270,28 @@ async fn release(pg: &sqlx::PgPool, org: &str) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// The `[from, to)` runs of `step`-long buckets that hold the late `buckets` (epoch ms, any alignment) and lie before
+/// `frontier`: the job rolls up later ones anyway. Each run is re-rolled with one query.
+fn repair_ranges(buckets: &[i64], frontier: i64, step: i64) -> Vec<(i64, i64)> {
+    let mut starts: Vec<i64> = buckets.iter().map(|b| floor(*b, step)).filter(|b| *b < frontier).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for b in starts {
+        match out.last_mut() {
+            Some(run) if run.1 == b => run.1 = b + step,
+            _ => out.push((b, b + step)),
+        }
+    }
+    out
+}
+
 /// Find late samples without scanning the samples themselves. Wait at least two minutes so the
 /// current arrival minute is closed and replicated; the cluster delay check in `run` also applies.
-async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, now: i64, lateness_ms: i64) -> anyhow::Result<Progress> {
+async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bool, org: &str, now: i64, lateness_ms: i64) -> anyhow::Result<Progress> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct Arrival {
-        bucket: Option<u32>,
+        buckets: Vec<u32>,
         stale: u64,
     }
     let (from,): (i64,) = sqlx::query_as("SELECT (extract(epoch FROM arrivals_until) * 1000)::bigint FROM metric_rollups WHERE org_id = $1 AND tier = '5m'")
@@ -290,9 +308,9 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, 
     );
     let p = read_progress(pg, org).await?;
     let horizon = floor(now - REPAIR_HORIZON_MS, FIVE_MINUTES_MS);
-    let Arrival { bucket: late, stale } = ch
+    let Arrival { buckets, stale } = ch
         .query(
-            "SELECT minOrNullIf(toUnixTimestamp(Bucket), Bucket >= toDateTime(intDiv(?, 1000))) AS bucket, \
+            "SELECT groupUniqArrayIf(toUnixTimestamp(Bucket), Bucket >= toDateTime(intDiv(?, 1000))) AS buckets, \
              countIf(Bucket < toDateTime(intDiv(?, 1000))) AS stale FROM otel.metrics_arrivals \
              WHERE OrgId = {oc_org:String} AND ArrivalMinute >= toDateTime(intDiv(?, 1000)) \
              AND ArrivalMinute < toDateTime(intDiv(?, 1000)) AND Bucket < toDateTime(intDiv(?, 1000)) \
@@ -307,23 +325,19 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, 
         .bind((lateness_ms - MINUTE_MS).max(0) / 1000)
         .fetch_one()
         .await?;
-    let mut tx = pg.begin().await?;
     if stale > 0 {
         tracing::warn!(org = %org, buckets = stale, "late metric samples older than the repair horizon are left out of the rollups");
     }
-    if let Some(bucket) = late {
-        let five_minutes = i64::from(bucket) * 1000;
-        let hour = floor(five_minutes, HOUR_MS);
-        sqlx::query(
-            "UPDATE metric_rollups SET done_until = LEAST(done_until, to_timestamp(\
-             (CASE WHEN tier = '5m' THEN $2::bigint ELSE $3::bigint END)::double precision / 1000)), updated_at = now() WHERE org_id = $1",
-        )
-        .bind(org)
-        .bind(five_minutes)
-        .bind(hour)
-        .execute(&mut *tx)
-        .await?;
+    // Re-roll the late buckets where they are (hours after their 5-minute buckets), before the cursor moves: a
+    // failure leaves the arrivals to the next run. Progress doesn't move back, so a partition replayed hours late
+    // re-rolls what it delivers instead of everything since its oldest point.
+    let late: Vec<i64> = buckets.iter().map(|b| i64::from(*b) * 1000).collect();
+    for (tier, frontier) in [(Tier::FiveMinutes, p.five_minutes), (Tier::Hour, p.hour)] {
+        for (from, to) in repair_ranges(&late, frontier, tier.bucket_ms()) {
+            roll(ch, cluster, tier, from, to).await?;
+        }
     }
+    let mut tx = pg.begin().await?;
     sqlx::query("UPDATE metric_rollups SET arrivals_until = to_timestamp($2::double precision / 1000) WHERE org_id = $1 AND tier = '5m'")
         .bind(org)
         .bind(to)
@@ -338,7 +352,7 @@ async fn run_org(st: &AppState, org: &str, now: i64) -> anyhow::Result<Progress>
     let lateness = st.config.metrics_rollup_lateness_secs * 1000;
     let ch = st.ch(org);
     let cluster = st.tables.cluster.is_some();
-    let mut p = repair_arrivals(&st.postgres, &ch, org, now, lateness).await?;
+    let mut p = repair_arrivals(&st.postgres, &ch, cluster, org, now, lateness).await?;
     for tier in [Tier::FiveMinutes, Tier::Hour] {
         for _ in 0..CHUNKS_PER_RUN {
             let done = if tier == Tier::FiveMinutes { p.five_minutes } else { p.hour };
@@ -506,7 +520,19 @@ mod tests {
         retention: u16,
     }
 
-    /// Replay repairs both tiers automatically; the arrival cursor must not skip unsettled
+    /// Late buckets are re-rolled where they are, each contiguous run once: a partition replayed hours late re-rolls
+    /// what it delivers, not every bucket since its oldest point (which kept ClickHouse busy re-rolling the same day).
+    #[test]
+    fn late_buckets_are_re_rolled_as_contiguous_runs_below_the_frontier() {
+        const M5: i64 = FIVE_MINUTES_MS;
+        let late = [3 * M5, 0, M5, M5, 3 * M5, 2 * HOUR_MS, 13 * M5];
+        assert_eq!(repair_ranges(&late, HOUR_MS, M5), vec![(0, 2 * M5), (3 * M5, 4 * M5)], "at or past the frontier the job rolls them anyway");
+        assert_eq!(repair_ranges(&late, 3 * HOUR_MS, HOUR_MS), vec![(0, 3 * HOUR_MS)], "hours 0, 1 and 2 are one run");
+        assert_eq!(repair_ranges(&[2 * HOUR_MS + M5], 3 * HOUR_MS, HOUR_MS), vec![(2 * HOUR_MS, 3 * HOUR_MS)], "a late 5-minute bucket re-rolls its hour");
+        assert!(repair_ranges(&[], HOUR_MS, M5).is_empty());
+    }
+
+    /// Replay repairs both tiers automatically, in place; the arrival cursor must not skip unsettled
     /// minutes or move when the metadata query fails. Uses actual materialized-view markers.
     #[tokio::test]
     async fn arrivals_repair_closed_buckets_and_preserve_other_orgs() {
@@ -535,22 +561,19 @@ mod tests {
         // Kafka replay adds a point to a bucket the worker already closed.
         insert(sample_start + 2 * MINUTE_MS, 20.0f64).execute().await.unwrap();
         let before = read_progress(&pg, &org).await.unwrap();
-        assert_eq!(repair_arrivals(&pg, &ch, &org, now, LATE).await.unwrap(), before, "open arrival minutes are not acknowledged");
+        assert_eq!(repair_arrivals(&pg, &ch, live.cluster(), &org, now, LATE).await.unwrap(), before, "open arrival minutes are not acknowledged");
         let broken = ch.clone().with_url("http://127.0.0.1:1");
-        assert!(repair_arrivals(&pg, &broken, &org, now + 5 * MINUTE_MS, LATE).await.is_err());
+        assert!(repair_arrivals(&pg, &broken, live.cluster(), &org, now + 5 * MINUTE_MS, LATE).await.is_err());
         let (cursor,): (i64,) = sqlx::query_as("SELECT (extract(epoch FROM arrivals_until) * 1000)::bigint FROM metric_rollups WHERE org_id = $1 AND tier = '5m'")
             .bind(&org)
             .fetch_one(&pg)
             .await
             .unwrap();
         assert_eq!(cursor, floor(now, MINUTE_MS), "failed metadata reads do not advance the cursor");
-        let p = repair_arrivals(&pg, &ch, &org, now + 5 * MINUTE_MS, LATE).await.unwrap();
-        assert_eq!(p, Progress { five_minutes: sample_start, hour: sample_start });
+        let p = repair_arrivals(&pg, &ch, live.cluster(), &org, now + 5 * MINUTE_MS, LATE).await.unwrap();
+        assert_eq!(p, before, "progress stays: only the late bucket is re-rolled");
         assert_eq!(read_progress(&pg, &other).await.unwrap(), before, "repair is tenant scoped");
-        roll(&ch, live.cluster(), Tier::FiveMinutes, p.five_minutes, sample_start + HOUR_MS).await.unwrap();
-        roll(&ch, live.cluster(), Tier::Hour, p.hour, sample_start + HOUR_MS).await.unwrap();
         for tier in [Tier::FiveMinutes, Tier::Hour] {
-            assert!(advance(&pg, &org, tier, sample_start, sample_start + HOUR_MS).await.unwrap());
             let sum: f64 = ch
                 .query(&format!("SELECT sum(Sum) FROM otel.metrics_rollup_{} FINAL WHERE OrgId = {{oc_org:String}}", tier.name()))
                 .fetch_one()
@@ -559,17 +582,17 @@ mod tests {
             assert_eq!(sum, 30.0, "late points appear in {} exactly once", tier.name());
         }
         assert_eq!(
-            repair_arrivals(&pg, &ch, &org, now + 5 * MINUTE_MS, LATE).await.unwrap(),
+            repair_arrivals(&pg, &ch, live.cluster(), &org, now + 5 * MINUTE_MS, LATE).await.unwrap(),
             before,
-            "processed arrivals do not rewind again"
+            "processed arrivals are not repaired again"
         );
         for id in [&org, &other] {
             sqlx::query("DELETE FROM orgs WHERE id = $1").bind(id).execute(&pg).await.unwrap();
         }
     }
 
-    /// A point arriving days after its bucket (CloudWatch's daily S3 metrics) rewinds the rollups
-    /// while its raw samples are surely kept; older ones are skipped instead of halting the org.
+    /// A point arriving days after its bucket (CloudWatch's daily S3 metrics) is re-rolled while its raw samples are
+    /// surely kept; older ones are skipped instead of halting the org. Progress never moves back.
     #[tokio::test]
     async fn arrivals_past_the_repair_horizon_are_skipped_not_fatal() {
         let Some(live) = crate::test_support::live_clickhouse().await else { return };
@@ -591,14 +614,23 @@ mod tests {
         };
         // Ten days late: its raw samples may already be gone, so it isn't re-rolled.
         arrived(floor(now - 10 * 24 * HOUR_MS, FIVE_MINUTES_MS)).execute().await.unwrap();
-        let p = repair_arrivals(&pg, &ch, &org, now, LATE).await.expect("a stale arrival does not halt the org");
+        let p = repair_arrivals(&pg, &ch, live.cluster(), &org, now, LATE).await.expect("a stale arrival does not halt the org");
         assert_eq!(p, Progress { five_minutes: done, hour: done });
-        // Three days late, as S3's daily metrics come: re-rolled.
+        // Three days late, as S3's daily metrics come: re-rolled in place.
         let three_days = floor(now - 3 * 24 * HOUR_MS, FIVE_MINUTES_MS);
+        ch.query("INSERT INTO otel.metrics_samples (OrgId, MetricName, SeriesId, TimeUnix, Value, RetentionDays, Retention5mDays, Retention1hDays) VALUES ({oc_org:String}, 'aws.s3.bucket_size_bytes', 1, fromUnixTimestamp64Milli(?), 7, 30, 90, 395)")
+            .bind(three_days + MINUTE_MS)
+            .execute()
+            .await
+            .unwrap();
         sqlx::query("UPDATE metric_rollups SET arrivals_until = to_timestamp($2::double precision / 1000) WHERE org_id = $1").bind(&org).bind(cursor).execute(&pg).await.unwrap();
         arrived(three_days).execute().await.unwrap();
-        let p = repair_arrivals(&pg, &ch, &org, now, LATE).await.unwrap();
-        assert_eq!(p, Progress { five_minutes: three_days, hour: floor(three_days, HOUR_MS) });
+        let p = repair_arrivals(&pg, &ch, live.cluster(), &org, now, LATE).await.unwrap();
+        assert_eq!(p, Progress { five_minutes: done, hour: done });
+        for tier in [Tier::FiveMinutes, Tier::Hour] {
+            let sum: f64 = ch.query(&format!("SELECT sum(Sum) FROM otel.metrics_rollup_{} FINAL WHERE OrgId = {{oc_org:String}}", tier.name())).fetch_one().await.unwrap();
+            assert_eq!(sum, 7.0, "the late point is in the {} rollup", tier.name());
+        }
         sqlx::query("DELETE FROM orgs WHERE id = $1").bind(&org).execute(&pg).await.unwrap();
     }
 

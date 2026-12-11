@@ -289,8 +289,10 @@ then resets both OTLP log topics and verifies stable identities and event/fallba
 The test uses the shipped Collector configuration. It does not stop or reuse the application stack.
 
 Metric replay also needs rollup repair. `otel.metrics_arrivals` records arrival minutes and event-time buckets
-for both scalar and distribution samples. The rollup worker scans settled arrival minutes, transactionally
-rewinds both tier frontiers for affected closed buckets, and then recalculates them from samples. Automatic
+for both scalar and distribution samples. The rollup worker scans settled arrival minutes and recalculates,
+in place, the affected closed 5-minute buckets and their hours (contiguous runs, one query each) before moving its
+cursor. Tier frontiers never move back: rewinding them made every late point re-roll all the organization's
+buckets since it, and a partition replayed 16 hours late kept ClickHouse re-rolling the same day. Automatic
 repair covers the last six days, a day inside the shortest raw retention tier (seven days), so the raw samples of
 a re-rolled bucket still exist; that takes in Kafka replays and CloudWatch's daily metrics (S3 sizes arrive days
 late). Older late data is left out of the rollups with a warning; it doesn't halt the organization's rollups
