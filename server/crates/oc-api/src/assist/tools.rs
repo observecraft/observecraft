@@ -94,7 +94,7 @@ const DEFS: &[Def] = &[
         skill: "monitors",
         writes: false,
         description: "Find monitors by name, tag or query text, with their state (OK, Warn, Alert, No Data).",
-        schema: || object(json!({"query": {"type": "string"}, "statuses": {"type": "array", "items": {"type": "string", "enum": ["alert", "warn", "no_data", "ok"]}}}), &[]),
+        schema: || object(json!({"query": {"type": "string"}, "statuses": {"type": "array", "items": {"type": "string", "enum": ["alert", "warn", "nodata", "ok"]}}}), &[]),
     },
     Def {
         name: "get_monitor",
@@ -480,6 +480,15 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn every_monitor_status_offered_is_one_the_search_takes() {
+        let def = DEFS.iter().find(|d| d.name == "search_monitors").unwrap();
+        let offered = (def.schema)()["properties"]["statuses"]["items"]["enum"].as_array().unwrap().clone();
+        for status in offered {
+            assert!(serde_json::from_value::<crate::routes::monitor_engine::MonitorStatus>(status.clone()).is_ok(), "{status} isn't a monitor status");
+        }
+    }
 
     #[test]
     fn ranges_are_relative_to_now_or_epoch_milliseconds() {
