@@ -12,7 +12,7 @@ import { SeverityBadge } from '../common';
 import { RemediationCard } from '../../../components/security/RemediationCard';
 import { FINDING_TABS, SubTabs } from './CloudSecurityLayout';
 import { EcosystemIcon, OsIcon, ResourceType, ResourceTypeIcon, resourceKind } from './resourceTypes';
-import { useCve, useInfraVulnerabilities, useMisconfigurations, usePostureScans, useScanNow, useTriage } from './queries';
+import { useAdvisoryVulnerabilities, useCve, useMisconfigurations, useVulnExplore, usePostureScans, useScanNow, useTriage } from './queries';
 
 const RANK = ['low', 'medium', 'high', 'critical'];
 
@@ -437,37 +437,15 @@ function Drawer({ onClose, title, severity, sub, children }: { onClose: () => vo
 
 // ================================================================ vulnerabilities
 
-const VULN_FIELDS = (v: InfraVulnerability, key: string): (string | null | undefined)[] => {
-  switch (key.replace(/^@/, '')) {
-    case 'severity':
-      return [v.severity];
-    case 'status':
-      return [v.status];
-    case 'cve':
-      return [v.cve, v.advisoryId];
-    case 'package':
-      return [v.package];
-    case 'ecosystem':
-      return [v.ecosystem];
-    case 'resource_type':
-      return [v.resourceKind];
-    case 'resource':
-      return [v.resourceName];
-    case 'host':
-      return [v.host];
-    case 'os':
-      return [v.os];
-    case 'env':
-      return [v.env];
-    case 'running':
-      return [String(v.running)];
-    case 'exploit_available':
-      return [String(v.exploitAvailable)];
-    case 'fix_available':
-      return [String(!!v.fixed)];
-    default:
-      return [];
-  }
+/** The facets the server counts, with their labels and panel groups. */
+const VULN_FACETS: Record<string, [string, string]> = {
+  severity: ['Severity', 'CORE'],
+  resource_type: ['Resource Type', 'CORE'],
+  '@package': ['Package', 'CORE'],
+  ecosystem: ['Ecosystem', 'CORE'],
+  os: ['Operating System', 'CORE'],
+  host: ['Host', 'INFRASTRUCTURE'],
+  env: ['Env', 'TAGS'],
 };
 
 /** Cloud Security → Findings → Vulnerabilities (hosts and container images). */
@@ -479,36 +457,11 @@ export function InfraVulnerabilitiesPage() {
   const open = params.get('vuln');
   const quick = { running: params.get('running') === '1', exploit: params.get('exploit') === '1', fix: params.get('fix') === '1', severe: params.get('severity') === 'high' };
   const [controls, setControls] = useState(true);
-  const q = useInfraVulnerabilities(status);
   const terms = parseQuery(query);
-  const all = q.data ?? [];
-  const rows = all.filter(
-    (v) =>
-      matches(v, terms, VULN_FIELDS, (x) => `${x.advisoryId} ${x.cve ?? ''} ${x.title} ${x.package} ${x.resourceName}`) &&
-      (!quick.running || v.running) &&
-      (!quick.exploit || v.exploitAvailable) &&
-      (!quick.fix || !!v.fixed) &&
-      (!quick.severe || ['high', 'critical'].includes(v.severity)),
-  );
-  const facets = facetsOf(rows, [
-    ['severity', 'Severity', 'CORE', (v) => [v.severity]],
-    ['resource_type', 'Resource Type', 'CORE', (v) => [v.resourceKind]],
-    ['@package', 'Package', 'CORE', (v) => [v.package]],
-    ['ecosystem', 'Ecosystem', 'CORE', (v) => [v.ecosystem]],
-    ['os', 'Operating System', 'CORE', (v) => [v.os]],
-    ['host', 'Host', 'INFRASTRUCTURE', (v) => [v.host]],
-    ['env', 'Env', 'TAGS', (v) => [v.env]],
-  ]);
-  const groups = useMemo(() => {
-    const m = new Map<string, InfraVulnerability[]>();
-    for (const v of rows) {
-      const k = group === 'package' ? `${v.ecosystem}:${v.package}@${v.version}` : group === 'resource' ? v.resourceId : group === 'none' ? v.key : v.advisoryId;
-      const items = m.get(k);
-      if (items) items.push(v);
-      else m.set(k, [v]);
-    }
-    return [...m.entries()].sort((a, b) => RANK.indexOf(b[1][0].severity) - RANK.indexOf(a[1][0].severity) || (b[1][0].score ?? 0) - (a[1][0].score ?? 0));
-  }, [rows, group]);
+  // The server searches, filters, facets and groups every occurrence; a page of groups comes back.
+  const q = useVulnExplore({ status, group, terms, running: quick.running, exploit: quick.exploit, fix: quick.fix, severe: quick.severe, limit: 500 });
+  const facets: Facet[] = (q.data?.facets ?? []).map((f) => ({ ...f, label: VULN_FACETS[f.key]?.[0] ?? f.key, group: VULN_FACETS[f.key]?.[1] ?? 'CORE' }));
+  const groups = q.data?.groups ?? [];
   const toggle = (k: string, on: boolean) => set(k, on ? null : k === 'severity' ? 'high' : '1');
   return (
     <div className="sec-explorer">
@@ -526,7 +479,7 @@ export function InfraVulnerabilitiesPage() {
         onGroup={(g) => set('group', g === 'vulnerability' ? null : g)}
         status={status}
         onStatus={(s) => set('status', s === 'open' ? null : s)}
-        count={groups.length}
+        count={q.data?.groupsTotal ?? 0}
         noun={group === 'none' ? 'vulnerabilities' : 'groups found'}
         controls={controls}
         onControls={() => setControls((c) => !c)}
@@ -568,7 +521,7 @@ export function InfraVulnerabilitiesPage() {
             <Empty>
               <b>No matching vulnerabilities.</b>
               <p className="muted">
-                {all.length
+                {q.data?.total
                   ? 'Change the search or the filters.'
                   : 'Enable SBOMs on the Datadog Agent (DD_SBOM_ENABLED, DD_SBOM_HOST_ENABLED, DD_SBOM_CONTAINER_IMAGE_ENABLED) to scan hosts and images.'}
               </p>
@@ -586,54 +539,51 @@ export function InfraVulnerabilitiesPage() {
                 </tr>
               </thead>
               <tbody>
-                {groups.map(([k, items]) => {
-                  const v = items[0];
-                  const res = new Set(items.map((x) => x.resourceId)).size;
-                  return (
-                    <tr key={k} className={open === v.advisoryId ? 'selected' : ''} onClick={() => set('vuln', v.advisoryId)}>
-                      <td>
-                        {group === 'package' ? (
-                          <b className="mono csm-with-icon">
-                            <EcosystemIcon ecosystem={v.ecosystem} /> {v.package} {v.version}
-                          </b>
-                        ) : group === 'resource' ? (
-                          <b className="csm-with-icon">
-                            <OsIcon os={v.os} /> {v.resourceName}
-                          </b>
-                        ) : (
-                          <>
-                            <b>{v.title}</b>
-                            <div className="muted sec-sub mono">{[...new Set([v.cve, v.advisoryId].filter(Boolean))].join(' · ')}</div>
-                          </>
-                        )}
-                      </td>
-                      <td className="nowrap">
-                        <SeverityBadge severity={v.severity} /> {v.score != null && <span className="muted">{v.score.toFixed(1)}</span>}
-                      </td>
-                      <td>
-                        <div className="sec-tags">
-                          {items.some((x) => x.running) && <span className="tag-chip">Running</span>}
-                          {items.some((x) => x.exploitAvailable) && <span className="tag-chip sec-ransom">Exploited</span>}
-                        </div>
-                      </td>
-                      <td className="num">{group === 'resource' ? new Set(items.map((x) => x.advisoryId)).size : res}</td>
-                      <td className="mono csm-detail">{group === 'resource' ? `${v.resourceKind.replace('_', ' ')} · ${v.os}` : `${v.package} ${v.version}`}</td>
-                      <td className="mono">{v.fixed ?? <span className="muted">—</span>}</td>
-                    </tr>
-                  );
-                })}
+                {groups.map((v) => (
+                  <tr key={v.key} className={open === v.advisoryId ? 'selected' : ''} onClick={() => set('vuln', v.advisoryId)}>
+                    <td>
+                      {group === 'package' ? (
+                        <b className="mono csm-with-icon">
+                          <EcosystemIcon ecosystem={v.ecosystem} /> {v.package} {v.version}
+                        </b>
+                      ) : group === 'resource' ? (
+                        <b className="csm-with-icon">
+                          <OsIcon os={v.os} /> {v.resourceName}
+                        </b>
+                      ) : (
+                        <>
+                          <b>{v.title}</b>
+                          <div className="muted sec-sub mono">{[...new Set([v.cve, v.advisoryId].filter(Boolean))].join(' · ')}</div>
+                        </>
+                      )}
+                    </td>
+                    <td className="nowrap">
+                      <SeverityBadge severity={v.severity} /> {v.score != null && <span className="muted">{v.score.toFixed(1)}</span>}
+                    </td>
+                    <td>
+                      <div className="sec-tags">
+                        {v.running && <span className="tag-chip">Running</span>}
+                        {v.exploitAvailable && <span className="tag-chip sec-ransom">Exploited</span>}
+                      </div>
+                    </td>
+                    <td className="num">{group === 'resource' ? v.vulnerabilities : v.resources}</td>
+                    <td className="mono csm-detail">{group === 'resource' ? `${v.resourceKind.replace('_', ' ')} · ${v.os}` : `${v.package} ${v.version}`}</td>
+                    <td className="mono">{v.fixed ?? <span className="muted">—</span>}</td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           )}
         </div>
       </div>
-      {open && createPortal(<VulnDrawer id={open} rows={all.filter((v) => v.advisoryId === open)} onClose={() => set('vuln', null)} />, document.body)}
+      {open && createPortal(<VulnDrawer id={open} status={status} onClose={() => set('vuln', null)} />, document.body)}
     </div>
   );
 }
 
-function VulnDrawer({ id, rows, onClose }: { id: string; rows: InfraVulnerability[]; onClose: () => void }) {
+function VulnDrawer({ id, status, onClose }: { id: string; status: FindingStatus; onClose: () => void }) {
   const a = useCve(id);
+  const rows = useAdvisoryVulnerabilities(id, status).data ?? [];
   // The resource whose fix the drawer shows: an image first (hosts have no repository), then another picked below.
   const [picked, setPicked] = useState<string | null>(null);
   const first = rows.find((v) => v.key === picked) ?? rows.find((v) => v.resourceKind !== 'host') ?? rows[0];

@@ -406,23 +406,62 @@ pub(crate) async fn match_due_versions(pg: &sqlx::PgPool) -> Result<usize, sqlx:
     Ok(due.len())
 }
 
+/// What the matching pass reads changing: packages and libraries added, changed or removed, matches dropped (an
+/// advisory changed), and whether a match is due again ([`REMATCH_HOURS`]). Read from the statistics counters and the
+/// small matches table: the pass's own scan reads every package of every org (a million rows at a thousand images).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, sqlx::FromRow)]
+pub(crate) struct MatchInputs {
+    packages: i64,
+    dropped: i64,
+    rematch_due: bool,
+}
+
+pub(crate) async fn match_inputs(pg: &sqlx::PgPool) -> Result<MatchInputs, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del) FILTER (WHERE relname IN ('csm_packages', 'cs_libraries')), 0)::bigint AS packages, \
+         COALESCE(sum(n_tup_del) FILTER (WHERE relname = 'cs_matched_versions'), 0)::bigint AS dropped, \
+         EXISTS (SELECT 1 FROM cs_matched_versions WHERE matched_at <= now() - make_interval(hours => $1)) AS rematch_due \
+         FROM pg_stat_user_tables",
+    )
+    .bind(REMATCH_HOURS)
+    .fetch_one(pg)
+    .await
+}
+
+/// Whether the matching pass has anything to do since it last ran (`None`: it hasn't on this server).
+pub(crate) fn matching_due(last: Option<MatchInputs>, now: MatchInputs) -> bool {
+    now.rematch_due || last != Some(now)
+}
+
 /// Keeps the matches current: every 30 seconds, under the OSV lookup's lock so an advisory isn't stored while its
-/// versions are matched. Without OSV (no internet) it matches the advisories already stored.
+/// versions are matched, when its inputs changed ([`matching_due`]). Without OSV (no internet) it matches the
+/// advisories already stored.
 pub async fn run_vulnerability_matching(st: AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
+    let mut last: Option<MatchInputs> = None;
     loop {
         tick.tick().await;
         let Ok(mut conn) = st.postgres.acquire().await else { continue };
         if !matches!(sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(7310)").fetch_one(&mut *conn).await, Ok(true)) {
             continue;
         }
+        // Read before the pass: what changes while it runs is matched by the next one.
+        let inputs = match_inputs(&st.postgres).await.ok();
+        if inputs.is_some_and(|now| !matching_due(last, now)) {
+            let _ = sqlx::query("SELECT pg_advisory_unlock(7310)").execute(&mut *conn).await;
+            continue;
+        }
         let started = std::time::Instant::now();
         let mut matched = 0;
         loop {
             match match_due_versions(&st.postgres).await {
-                Ok(0) => break,
+                Ok(0) => {
+                    last = inputs;
+                    break;
+                }
                 Ok(n) => matched += n,
                 Err(e) => {
+                    // Not marked done: the next tick runs it again.
                     tracing::warn!(error = %e, "matching package versions with advisories failed");
                     break;
                 }
@@ -1285,15 +1324,18 @@ struct IastRow {
     trace_id: String,
 }
 
+/// The spans with IAST findings. By key presence: the attribute key index skips the granules without one.
+const IAST_SPANS: &str = "mapContains(SpanAttributes, '_dd.iast.json')";
+
 async fn iast_vulnerabilities(st: &AppState, org: &str, range: TimeRange) -> Result<Vec<RuntimeCodeVulnerability>, ApiError> {
     let rows: Vec<IastRow> = st
         .ch(org)
-        .query(
+        .query(&format!(
             "SELECT toString(ServiceName) AS service, ResourceAttributes['deployment.environment'] AS env, toString(SpanName) AS resource, \
              SpanAttributes['_dd.iast.json'] AS json, toUnixTimestamp64Milli(Timestamp) AS ts, TraceId AS trace_id FROM otel.otel_traces \
-             WHERE OrgId = {oc_org:String} AND Timestamp >= fromUnixTimestamp64Milli(?) AND Timestamp <= fromUnixTimestamp64Milli(?) \
-             AND SpanAttributes['_dd.iast.json'] != '' ORDER BY Timestamp DESC LIMIT 5000",
-        )
+             WHERE OrgId = {{oc_org:String}} AND Timestamp >= fromUnixTimestamp64Milli(?) AND Timestamp <= fromUnixTimestamp64Milli(?) \
+             AND {IAST_SPANS} ORDER BY Timestamp DESC LIMIT 5000"
+        ))
         .bind(range.from)
         .bind(range.to)
         .fetch_all()
@@ -2029,6 +2071,40 @@ pub async fn seed_demo(st: &AppState, org: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iast_spans_are_found_through_the_attribute_key_index() {
+        assert!(IAST_SPANS.contains("mapContains(SpanAttributes, '_dd.iast.json')"));
+    }
+
+    /// The matching pass skips its scan of every package while no package came or went, no match was dropped
+    /// (an advisory changed) and no match is due again. Live: skipped unless OC_TEST_POSTGRES_URL and
+    /// OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn the_matching_scan_runs_only_when_its_inputs_changed() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "matchsig").await;
+        while match_due_versions(&st.postgres).await.unwrap() > 0 {}
+        let before = match_inputs(&st.postgres).await.unwrap();
+        assert!(!matching_due(Some(before), before));
+        sqlx::query("INSERT INTO csm_packages (org_id, entity_id, ecosystem, name, version) VALUES ($1, 'sha256:abc', 'Alpine:v3.19', 'example-musl', '1.2.4-r2')")
+            .bind(&org)
+            .execute(&st.postgres)
+            .await
+            .unwrap();
+        // The statistics counters are flushed when the inserting session goes idle.
+        let mut after = match_inputs(&st.postgres).await.unwrap();
+        for _ in 0..50 {
+            if after != before {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            after = match_inputs(&st.postgres).await.unwrap();
+        }
+        assert!(matching_due(Some(before), after));
+        assert!(matching_due(None, after), "the first pass always runs");
+    }
 
     #[test]
     fn filters_page_and_match_text() {

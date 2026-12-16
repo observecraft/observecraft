@@ -15,7 +15,7 @@ import { ResourceScope, useAccountNames } from '../../../components/provenance/R
 import { Pager } from '../../../components/ui/Pager';
 import type { TagTarget } from '../../../api/tagging/types';
 import { useResourceProvenance } from '../../infrastructure/taggingQueries';
-import { useCve, useCves, useInfraPackages, useInfraVulnerabilities, useResourceCategories } from './queries';
+import { useAdvisoryVulnerabilities, useCve, useCves, useInfraPackages, useResourceCategories } from './queries';
 
 const PAGE = 25;
 
@@ -322,7 +322,7 @@ export function CveExplorerPage() {
       { replace: true },
     );
   const q = useCves({ query, severity, impact, exploited, offset, limit: PAGE });
-  const vulns = useInfraVulnerabilities('all');
+  const vulns = useAdvisoryVulnerabilities(open, 'all');
   const total = q.data?.total ?? 0;
   return (
     <div className="sec-page">
@@ -436,11 +436,7 @@ export function CveExplorerPage() {
           </table>
         </>
       )}
-      {open &&
-        createPortal(
-          <CveDrawer id={open} resources={(vulns.data ?? []).filter((v) => v.advisoryId === open)} row={q.data?.rows.find((r) => r.id === open)} onClose={() => set('cve', null)} />,
-          document.body,
-        )}
+      {open && createPortal(<CveDrawer id={open} resources={vulns.data ?? []} row={q.data?.rows.find((r) => r.id === open)} onClose={() => set('cve', null)} />, document.body)}
     </div>
   );
 }

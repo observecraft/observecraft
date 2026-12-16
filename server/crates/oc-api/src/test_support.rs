@@ -69,6 +69,10 @@ pub async fn replicas_with(count: usize, configure: impl Fn(&mut crate::config::
     Some((backend, states))
 }
 
+/// Held by tests that seed the demo advisories and read their matches: seeding an advisory drops its matches until
+/// the next matching pass, so another test reading meanwhile would miss them.
+pub static DEMO_ADVISORIES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A fresh org id for one test run (rows in the shared test databases never collide).
 pub fn org(prefix: &str) -> String {
     format!("{prefix}-{}-{}", std::process::id(), crate::routes::metrics::now_ms())

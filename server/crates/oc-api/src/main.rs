@@ -158,13 +158,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("demo RUM application")?;
 
-    // Expired sessions, one-time links, SSO requests and replay records.
+    // Expired sessions, one-time links, SSO requests and replay records; SBOMs of hosts and images long gone.
     let pg = state.postgres.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         loop {
             tick.tick().await;
             auth::sweep(&pg).await;
+            if let Err(e) = routes::cloud_security::prune_stale_sboms(&pg).await {
+                tracing::warn!(error = %e, "pruning stale SBOMs failed");
+            }
         }
     });
 

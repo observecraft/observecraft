@@ -151,6 +151,7 @@ pub mod workload_catalog;
 pub mod workload_protection;
 pub mod cloud_posture;
 pub mod cloud_security;
+pub mod cloud_security_explore;
 pub mod cloud_security_rules;
 pub mod security_catalog;
 pub mod security_engine;
@@ -1031,6 +1032,7 @@ use crate::state::AppState;
         cloud_posture::scans,
         cloud_posture::scan_now,
         cloud_security::vulnerabilities,
+        cloud_security::explore_vulnerabilities,
         cloud_security::resources,
         cloud_security::packages,
         cloud_security::cves,
@@ -1867,6 +1869,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/cloud-security/misconfigurations", post(cloud_security::misconfigurations))
         .route("/api/v1/cloud-security/scans", get(cloud_posture::scans).post(cloud_posture::scan_now))
         .route("/api/v1/cloud-security/vulnerabilities", post(cloud_security::vulnerabilities))
+        .route("/api/v1/cloud-security/vulnerabilities/explore", post(cloud_security::explore_vulnerabilities))
         .route("/api/v1/cloud-security/resources", get(cloud_security::resources))
         .route("/api/v1/cloud-security/packages", get(cloud_security::packages))
         .route("/api/v1/cloud-security/cves", get(cloud_security::cves))
@@ -2782,6 +2785,7 @@ mod tests {
             ("rum_analytics.rs", include_str!("rum_analytics.rs")),
             ("rum_replay.rs", include_str!("rum_replay.rs")),
             ("cloud_security.rs", include_str!("cloud_security.rs")),
+            ("cloud_security_explore.rs", include_str!("cloud_security_explore.rs")),
             ("../spa.rs", include_str!("../spa.rs")),
             ("appsec.rs", include_str!("appsec.rs")),
             ("log_migration.rs", include_str!("log_migration.rs")),

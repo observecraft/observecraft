@@ -11,6 +11,10 @@ export type InfraVulnerability = Omit<S['InfraAdvisory'] & S['InfraResource'] & 
   /** Triage key. */
   key: string;
 };
+/** The Vulnerabilities page's search, filters and grouping, computed by the server over every occurrence. */
+export type VulnExploreRequest = S['ExploreRequest'];
+export type VulnExplore = S['VulnExplore'];
+export type VulnGroup = S['VulnGroup'];
 export type ResourceCategory = S['ResourceCategory'];
 export type InfraPackage = S['InfraPackage'];
 export type CvePage = S['CvePage'];

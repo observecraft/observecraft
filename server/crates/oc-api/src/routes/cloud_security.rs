@@ -38,6 +38,9 @@ use crate::state::AppState;
 /// SBOMs older than this are of resources gone.
 const STALE_DAYS: i32 = 7;
 
+/// Hosts and images not seen for this long are removed with their packages ([`prune_stale_sboms`]).
+pub const SBOM_RETENTION_DAYS: i32 = 30;
+
 // ================================================================ SBOM ingest
 
 #[derive(Deserialize, Debug)]
@@ -338,6 +341,28 @@ pub struct VulnScope {
     pub advisory: Option<String>,
 }
 
+/// Removes the hosts and images of every org not seen for [`SBOM_RETENTION_DAYS`], with their packages, a hundred
+/// at a time (an image has hundreds of packages): the pages read the last [`STALE_DAYS`] only, but every read and
+/// the matching pass go through the packages. Every server runs it; a repeated delete removes nothing.
+pub async fn prune_stale_sboms(pg: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
+    let mut removed = 0;
+    loop {
+        let n: i64 = sqlx::query_scalar(
+            "WITH gone AS (DELETE FROM csm_sbom_entities WHERE (org_id, id) IN \
+               (SELECT org_id, id FROM csm_sbom_entities WHERE last_seen < now() - make_interval(days => $1) LIMIT 100) RETURNING org_id, id), \
+             packages AS (DELETE FROM csm_packages p USING gone g WHERE p.org_id = g.org_id AND p.entity_id = g.id) \
+             SELECT count(*) FROM gone",
+        )
+        .bind(SBOM_RETENTION_DAYS)
+        .fetch_one(pg)
+        .await?;
+        if n == 0 {
+            return Ok(removed);
+        }
+        removed += n;
+    }
+}
+
 /// The org's packages joined to the advisories the matching pass found for their versions
 /// ([`code_security::match_due_versions`]): one indexed join, no version comparison per read.
 const VULN_ROWS: &str = "SELECT e.id AS entity_id, e.kind, e.name AS entity_name, e.host, e.in_use, e.env, e.os, p.ecosystem, p.name, p.version, \
@@ -401,6 +426,90 @@ fn infra_vulnerabilities_of(rows: Vec<VulnRow>, meta: &HashMap<String, AdvisoryM
         .collect();
     out.sort_by(|a, b| model::severity_rank(&b.severity).cmp(&model::severity_rank(&a.severity)).then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)).then(a.key.cmp(&b.key)));
     out
+}
+
+/// The resources an inbox item names; the rest are counted.
+const INBOX_RESOURCES: i32 = 20;
+
+/// An advisory's open occurrences on running hosts and images, for the Security Inbox.
+pub struct InfraInboxItem {
+    pub advisory_id: String,
+    pub title: String,
+    pub cve: Option<String>,
+    pub severity: String,
+    pub package: String,
+    pub fixed: Option<String>,
+    pub exploit_available: bool,
+    /// The first [`INBOX_RESOURCES`] resource names, sorted.
+    pub resources: Vec<String>,
+    pub resource_count: i64,
+    /// Any of them an image (else all are hosts).
+    pub on_images: bool,
+    pub first_seen: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct InboxRow {
+    advisory_id: String,
+    package: String,
+    fixed: Option<String>,
+    first_seen: i64,
+    resources: Vec<String>,
+    resource_count: i64,
+    on_images: bool,
+}
+
+/// The open vulnerabilities of these severities on running hosts and images, one item per advisory: the inbox
+/// would otherwise list every (advisory, resource, package) occurrence, a hundred thousand at a thousand images.
+/// Grouped per distinct package version first, as [`vulnerability_counts`] does.
+pub async fn infra_inbox(st: &AppState, org: &str, severities: &[String]) -> Result<Vec<InfraInboxItem>, ApiError> {
+    let sql = format!(
+        "WITH e AS MATERIALIZED (SELECT id, name, kind FROM csm_sbom_entities WHERE org_id = $1 AND last_seen > now() - make_interval(days => $2) AND in_use), \
+         {MUTED_ADVISORIES}, \
+         m AS MATERIALIZED (SELECT x.ecosystem, x.package, x.version, x.advisory_id, x.fixed FROM cs_version_matches x JOIN cs_advisories a ON a.id = x.advisory_id \
+           WHERE a.withdrawn IS NULL AND a.severity = ANY($3)), \
+         pv AS MATERIALIZED (SELECT p.ecosystem, p.name, p.version, min(p.first_seen) AS first_seen, array_agg(DISTINCT e.name) AS resources, array_agg(DISTINCT e.kind) AS kinds \
+           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id \
+           WHERE EXISTS (SELECT 1 FROM m WHERE m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version) GROUP BY 1, 2, 3), \
+         o AS (SELECT m.advisory_id, pv.name AS package, m.fixed, pv.first_seen, r.resource, pv.kinds FROM pv \
+           JOIN m ON m.ecosystem = pv.ecosystem AND m.package = pv.name AND m.version = pv.version CROSS JOIN LATERAL unnest(pv.resources) AS r(resource) \
+           WHERE m.advisory_id NOT IN (SELECT advisory_id FROM muted) \
+           UNION ALL \
+           SELECT m.advisory_id, p.name, m.fixed, p.first_seen, e.name, ARRAY[e.kind] FROM muted JOIN m USING (advisory_id) \
+           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version JOIN e ON e.id = p.entity_id \
+           LEFT JOIN cs_triage t ON t.org_id = $1 AND t.key = 'csm-vuln:' || m.advisory_id || ':' || e.id || ':' || p.name WHERE COALESCE(t.status, 'open') = 'open') \
+         SELECT advisory_id, min(package) AS package, min(fixed) AS fixed, (EXTRACT(EPOCH FROM min(first_seen)) * 1000)::bigint AS first_seen, \
+         (array_agg(DISTINCT resource ORDER BY resource))[1:$4] AS resources, count(DISTINCT resource) AS resource_count, \
+         bool_or('container_image' = ANY(kinds)) AS on_images FROM o GROUP BY advisory_id"
+    );
+    let rows: Vec<InboxRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(org).bind(STALE_DAYS).bind(severities).bind(INBOX_RESOURCES).fetch_all(&st.postgres).await?;
+    let ids: Vec<&str> = rows.iter().map(|r| r.advisory_id.as_str()).collect();
+    let (meta, kev) = tokio::try_join!(
+        async { sqlx::query_as::<_, AdvisoryMeta>("SELECT id, aliases, summary, left(details, 400) AS details, severity, score, cwes FROM cs_advisories WHERE id = ANY($1)").bind(&ids).fetch_all(&st.postgres).await.map_err(ApiError::from) },
+        async { sqlx::query_scalar::<_, String>("SELECT cve_id FROM security_kev").fetch_all(&st.postgres).await.map_err(ApiError::from) },
+    )?;
+    let meta: HashMap<String, AdvisoryMeta> = meta.into_iter().map(|a| (a.id.clone(), a)).collect();
+    let kev: HashSet<String> = kev.into_iter().collect();
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let a = meta.get(&r.advisory_id)?;
+            let cve = a.aliases.iter().find(|x| x.starts_with("CVE-")).cloned();
+            Some(InfraInboxItem {
+                title: model::vulnerability_title(&a.summary, &a.details, &r.package, cve.as_deref(), &r.advisory_id),
+                cve,
+                severity: a.severity.clone(),
+                exploit_available: a.aliases.iter().any(|x| kev.contains(x)),
+                advisory_id: r.advisory_id,
+                package: r.package,
+                fixed: r.fixed,
+                resources: r.resources,
+                resource_count: r.resource_count,
+                on_images: r.on_images,
+                first_seen: r.first_seen,
+            })
+        })
+        .collect())
 }
 
 #[derive(Deserialize, ToSchema, Default)]
@@ -509,10 +618,32 @@ pub fn compact_vulnerabilities(list: Vec<InfraVulnerability>) -> InfraVulnerabil
     out
 }
 
-#[utoipa::path(post, path = "/api/v1/cloud-security/vulnerabilities", operation_id = "cloud_security_vulnerabilities", request_body = FindingStatusFilter,
+#[derive(Deserialize, ToSchema, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VulnerabilityFilter {
+    /// open (default) | muted | all
+    pub status: String,
+    /// Only this advisory's occurrences (a page's drawer); the explorer groups the rest.
+    pub advisory: Option<String>,
+}
+
+#[utoipa::path(post, path = "/api/v1/cloud-security/vulnerabilities", operation_id = "cloud_security_vulnerabilities", request_body = VulnerabilityFilter,
     responses((status = 200, body = InfraVulnerabilityList)), tag = "cloud-security")]
-pub async fn vulnerabilities(State(st): State<AppState>, ctx: AuthContext, Json(f): Json<FindingStatusFilter>) -> ApiResult<InfraVulnerabilityList> {
-    Ok(Json(compact_vulnerabilities(infra_vulnerabilities(&st, &ctx.org_id).await?.into_iter().filter(|v| keep(&v.status, &f.status)).collect())))
+pub async fn vulnerabilities(State(st): State<AppState>, ctx: AuthContext, Json(f): Json<VulnerabilityFilter>) -> ApiResult<InfraVulnerabilityList> {
+    let scope = VulnScope { advisory: f.advisory, ..Default::default() };
+    Ok(Json(compact_vulnerabilities(infra_vulnerabilities_in(&st, &ctx.org_id, &scope).await?.into_iter().filter(|v| keep(&v.status, &f.status)).collect())))
+}
+
+/// The Vulnerabilities page: its search, filters, facets and groups computed here, a page of groups returned.
+#[utoipa::path(post, path = "/api/v1/cloud-security/vulnerabilities/explore", operation_id = "cloud_security_vulnerabilities_explore",
+    request_body = super::cloud_security_explore::ExploreRequest, responses((status = 200, body = super::cloud_security_explore::VulnExplore)), tag = "cloud-security")]
+pub async fn explore_vulnerabilities(
+    State(st): State<AppState>,
+    ctx: AuthContext,
+    Json(req): Json<super::cloud_security_explore::ExploreRequest>,
+) -> ApiResult<super::cloud_security_explore::VulnExplore> {
+    let rows = infra_vulnerabilities(&st, &ctx.org_id).await?;
+    Ok(Json(super::cloud_security_explore::explore(&rows, &req)))
 }
 
 // ================================================================ misconfigurations
@@ -651,6 +782,12 @@ pub fn evaluate(resources: &[CatalogResource], manifests: &HashMap<String, Value
 }
 
 pub async fn misconfigurations_of(st: &AppState, org: &str) -> Result<(Vec<MisconfigFinding>, Vec<MisconfigRuleStatus>), ApiError> {
+    let (resources, manifests) = tokio::try_join!(catalog::load_all(st, org), manifests(st, org))?;
+    misconfigurations_with(st, org, &resources, &manifests).await
+}
+
+/// [`misconfigurations_of`] over the resources and manifests already read (the summary reads them for its coverage too).
+async fn misconfigurations_with(st: &AppState, org: &str, resources: &[CatalogResource], manifests: &HashMap<String, Value>) -> Result<(Vec<MisconfigFinding>, Vec<MisconfigRuleStatus>), ApiError> {
     use crate::posture::store;
     // Resources missing the tags the org's tagging policies require (a failure there leaves the other rules shown).
     let tagging = async {
@@ -659,15 +796,13 @@ pub async fn misconfigurations_of(st: &AppState, org: &str) -> Result<(Vec<Misco
             (0, vec![])
         }))
     };
-    let (resources, manifests, triage, failing, checks, (evaluated, gaps)) = tokio::try_join!(
-        catalog::load_all(st, org),
-        manifests(st, org),
+    let (triage, failing, checks, (evaluated, gaps)) = tokio::try_join!(
         code_security::triage_map(st, org),
         async { store::findings(&st.postgres, org, true).await.map_err(ApiError::from) },
         async { store::check_counts(&st.postgres, org).await.map_err(ApiError::from) },
         tagging,
     )?;
-    let (mut findings, mut rules) = evaluate(&resources, &manifests, &triage);
+    let (mut findings, mut rules) = evaluate(resources, manifests, &triage);
     let (scanned, scanned_rules) = posture_misconfigurations(&failing, &checks);
     findings.extend(scanned);
     let (tagged, tag_rule) = tagging_misconfigurations(evaluated, &gaps, &triage);
@@ -1159,23 +1294,44 @@ struct VulnCounts {
 
 /// The open vulnerabilities of hosts and images counted in the database: unique advisories per prioritization
 /// criterion, and (advisory, resource, package) occurrences per severity. Muted ones (Code Security's triage) are left out.
+///
+/// Images share most packages, so the occurrences (hundreds of thousands at a thousand images) are counted per
+/// distinct package version first and only then joined to the matches. Triage keys name single occurrences: the
+/// advisories with a muted one are counted occurrence by occurrence instead (`MUTED_ADVISORIES`, few).
 async fn vulnerability_counts(st: &AppState, org: &str) -> Result<VulnCounts, ApiError> {
     let kev: Vec<String> = sqlx::query_scalar("SELECT cve_id FROM security_kev").fetch_all(&st.postgres).await?;
     let high = "a.severity IN ('critical', 'high')";
     let exploited = "a.aliases && $3::text[]";
+    let sum = |severity: &str| format!("COALESCE(sum(o.n) FILTER (WHERE {severity}), 0)::bigint");
     let sql = format!(
-        "SELECT count(DISTINCT m.advisory_id) AS total, count(DISTINCT m.advisory_id) FILTER (WHERE e.in_use) AS running, \
-         count(DISTINCT m.advisory_id) FILTER (WHERE {exploited}) AS exploit_available, count(DISTINCT m.advisory_id) FILTER (WHERE m.fixed IS NOT NULL) AS fix_available, \
-         count(DISTINCT m.advisory_id) FILTER (WHERE {high}) AS high_or_critical, count(DISTINCT m.advisory_id) FILTER (WHERE e.in_use AND {exploited} AND {high}) AS high_exploit_risk, \
-         count(*) FILTER (WHERE a.severity = 'critical') AS critical, count(*) FILTER (WHERE a.severity = 'high') AS high, count(*) FILTER (WHERE a.severity = 'medium') AS medium, \
-         count(*) FILTER (WHERE a.severity = 'low') AS low, count(*) FILTER (WHERE a.severity NOT IN ('critical', 'high', 'medium', 'low')) AS unknown \
-         FROM csm_sbom_entities e JOIN csm_packages p ON p.org_id = e.org_id AND p.entity_id = e.id \
-         JOIN cs_version_matches m ON m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version JOIN cs_advisories a ON a.id = m.advisory_id \
-         LEFT JOIN cs_triage t ON t.org_id = e.org_id AND t.key = 'csm-vuln:' || m.advisory_id || ':' || e.id || ':' || p.name \
-         WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) AND a.withdrawn IS NULL AND COALESCE(t.status, 'open') = 'open'"
+        "WITH e AS MATERIALIZED (SELECT id, in_use FROM csm_sbom_entities WHERE org_id = $1 AND last_seen > now() - make_interval(days => $2)), \
+         {MUTED_ADVISORIES}, \
+         pv AS MATERIALIZED (SELECT p.ecosystem, p.name, p.version, count(*) AS n, count(*) FILTER (WHERE e.in_use) AS running \
+           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id GROUP BY 1, 2, 3), \
+         o AS (SELECT m.advisory_id, m.fixed, pv.n, pv.running FROM pv JOIN cs_version_matches m ON m.ecosystem = pv.ecosystem AND m.package = pv.name AND m.version = pv.version \
+           WHERE m.advisory_id NOT IN (SELECT advisory_id FROM muted) \
+           UNION ALL \
+           SELECT m.advisory_id, m.fixed, 1::bigint, CASE WHEN e.in_use THEN 1 ELSE 0 END::bigint FROM muted JOIN cs_version_matches m USING (advisory_id) \
+           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version JOIN e ON e.id = p.entity_id \
+           LEFT JOIN cs_triage t ON t.org_id = $1 AND t.key = 'csm-vuln:' || m.advisory_id || ':' || e.id || ':' || p.name WHERE COALESCE(t.status, 'open') = 'open') \
+         SELECT count(DISTINCT o.advisory_id) AS total, count(DISTINCT o.advisory_id) FILTER (WHERE o.running > 0) AS running, \
+         count(DISTINCT o.advisory_id) FILTER (WHERE {exploited}) AS exploit_available, count(DISTINCT o.advisory_id) FILTER (WHERE o.fixed IS NOT NULL) AS fix_available, \
+         count(DISTINCT o.advisory_id) FILTER (WHERE {high}) AS high_or_critical, count(DISTINCT o.advisory_id) FILTER (WHERE o.running > 0 AND {exploited} AND {high}) AS high_exploit_risk, \
+         {} AS critical, {} AS high, {} AS medium, {} AS low, {} AS unknown \
+         FROM o JOIN cs_advisories a ON a.id = o.advisory_id WHERE a.withdrawn IS NULL",
+        sum("a.severity = 'critical'"),
+        sum("a.severity = 'high'"),
+        sum("a.severity = 'medium'"),
+        sum("a.severity = 'low'"),
+        sum("a.severity NOT IN ('critical', 'high', 'medium', 'low')"),
     );
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(org).bind(STALE_DAYS).bind(&kev).fetch_one(&st.postgres).await?)
 }
+
+/// The CTE `muted`: the advisories of the org's muted `csm-vuln:<advisory>:<resource>:<package>` triage keys (bound as
+/// `$1`). Advisory ids (OSV's) hold no colon.
+const MUTED_ADVISORIES: &str = "muted AS MATERIALIZED (SELECT DISTINCT split_part(key, ':', 2) AS advisory_id FROM cs_triage \
+     WHERE org_id = $1 AND key LIKE 'csm-vuln:%' AND status <> 'open')";
 
 /// Open misconfigurations by severity, and how many rule × resource evaluations there were, over every source the
 /// Findings page shows (our rules, the account scans' checks, the tagging policies).
@@ -1191,11 +1347,15 @@ pub fn misconfiguration_summary(findings: &[MisconfigFinding], rules: &[Misconfi
 pub async fn summary(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<CloudSecuritySummary> {
     let org = &ctx.org_id;
     let pg = &st.postgres;
-    let (counts, resources, manifests, (findings, rules), (images, images_running), sbom_hosts, connected) = tokio::try_join!(
+    // The catalog and the manifests are read once, for the coverage and the misconfigurations.
+    let evaluated = async {
+        let (resources, manifests) = tokio::try_join!(catalog::load_all(&st, org), manifests(&st, org))?;
+        let misconfigs = misconfigurations_with(&st, org, &resources, &manifests).await?;
+        Ok::<_, ApiError>((resources, manifests, misconfigs))
+    };
+    let (counts, (resources, manifests, (findings, rules)), (images, images_running), sbom_hosts, connected) = tokio::try_join!(
         vulnerability_counts(&st, org),
-        catalog::load_all(&st, org),
-        manifests(&st, org),
-        misconfigurations_of(&st, org),
+        evaluated,
         async {
             sqlx::query_as::<_, (i64, i64)>(
                 "SELECT count(*) FILTER (WHERE kind = 'container_image'), count(*) FILTER (WHERE kind = 'container_image' AND in_use) \
@@ -1513,6 +1673,7 @@ mod tests {
         let Some((_, states)) = crate::test_support::replicas(1).await else { return };
         let st = &states[0];
         let org = crate::test_support::new_org(st, "csm").await;
+        let _advisories = crate::test_support::DEMO_ADVISORIES.lock().await;
         seed_demo_advisories(st).await.unwrap();
         let upload: SbomUpload = serde_json::from_value(serde_json::json!({
             "host": "i-0a1b2c3d4e5f60001", "env": "prod",
@@ -1535,6 +1696,8 @@ mod tests {
         let c = vulnerability_counts(st, &org).await.unwrap();
         assert_eq!((c.total, c.running, c.fix_available), (3, 3, 3));
         assert_eq!(c.critical + c.high + c.medium + c.low + c.unknown, 3);
+        let explored = super::super::cloud_security_explore::explore(&v, &Default::default());
+        assert_eq!((explored.total, explored.groups_total), (3, 3));
         let list = compact_vulnerabilities(v.clone());
         assert_eq!((list.advisories.len(), list.resources.len(), list.rows.len()), (3, 2, 3));
         let scoped = infra_vulnerabilities_in(st, &org, &VulnScope { advisory: Some("OCSA-DEMO-2026-0105".into()), ..Default::default() }).await.unwrap();
@@ -1548,5 +1711,64 @@ mod tests {
         let heartbeat: SbomUpload = serde_json::from_value(serde_json::json!({"host": "i-0a1b2c3d4e5f60001", "entities": [{"kind": "host", "id": "i-0a1b2c3d4e5f60001", "heartbeat": true}]})).unwrap();
         store_sbom(st, &org, &heartbeat).await.unwrap();
         assert_eq!(infra_vulnerabilities(st, &org).await.unwrap().len(), v.len());
+    }
+
+    /// Hosts and images not seen for [`SBOM_RETENTION_DAYS`] are removed with their packages; the others stay.
+    /// Live: skipped unless OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn sboms_not_seen_for_a_month_are_pruned() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "csmprune").await;
+        let image = |id: &str| serde_json::json!({"kind": "container_image", "id": id, "repoTags": ["registry.example.com/storefront-api:1.42.0"], "components": [
+            {"name": "example-musl", "version": "1.2.4-r2", "purl": "pkg:apk/alpine/example-musl@1.2.4-r2?distro=3.19.1"}]});
+        let upload: SbomUpload = serde_json::from_value(serde_json::json!({"host": "i-0a1b2c3d4e5f60001", "entities": [image("sha256:old"), image("sha256:new")]})).unwrap();
+        store_sbom(st, &org, &upload).await.unwrap();
+        sqlx::query("UPDATE csm_sbom_entities SET last_seen = now() - make_interval(days => $3 + 1) WHERE org_id = $1 AND id = $2")
+            .bind(&org)
+            .bind("sha256:old")
+            .bind(SBOM_RETENTION_DAYS)
+            .execute(&st.postgres)
+            .await
+            .unwrap();
+        prune_stale_sboms(&st.postgres).await.unwrap();
+        let entities: Vec<String> = sqlx::query_scalar("SELECT id FROM csm_sbom_entities WHERE org_id = $1").bind(&org).fetch_all(&st.postgres).await.unwrap();
+        let packages: Vec<String> = sqlx::query_scalar("SELECT entity_id FROM csm_packages WHERE org_id = $1").bind(&org).fetch_all(&st.postgres).await.unwrap();
+        assert_eq!((entities, packages), (vec!["sha256:new".to_string()], vec!["sha256:new".to_string()]));
+    }
+
+    /// The summary counts each open (advisory, resource, package) occurrence per severity and each advisory once per
+    /// criterion; a muted occurrence leaves the counts, and its advisory goes once all are muted. Live: skipped unless
+    /// OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn vulnerability_counts_leave_out_muted_occurrences() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "csmcount").await;
+        let _advisories = crate::test_support::DEMO_ADVISORIES.lock().await;
+        seed_demo_advisories(st).await.unwrap();
+        let image = |id: &str, tag: &str, in_use: bool| serde_json::json!({"kind": "container_image", "id": id, "repoTags": [tag], "inUse": in_use, "components": [
+            {"name": "example-musl", "version": "1.2.4-r2", "purl": "pkg:apk/alpine/example-musl@1.2.4-r2?distro=3.19.1"}]});
+        let upload: SbomUpload = serde_json::from_value(serde_json::json!({"host": "i-0a1b2c3d4e5f60001", "entities": [
+            {"kind": "host", "id": "i-0a1b2c3d4e5f60001", "components": [
+                {"name": "libexample-ssl3", "version": "3.0.11-1~deb12u2", "purl": "pkg:deb/debian/libexample-ssl3@3.0.11-1~deb12u2?distro=debian-12"}]},
+            image("sha256:aaa", "registry.example.com/storefront-api:1.42.0", true),
+            image("sha256:bbb", "registry.example.com/order-service:2.3.0", false),
+        ]}))
+        .unwrap();
+        store_sbom(st, &org, &upload).await.unwrap();
+        while code_security::match_due_versions(&st.postgres).await.unwrap() > 0 {}
+        let counts = || async {
+            let c = vulnerability_counts(st, &org).await.unwrap();
+            ((c.total, c.running, c.fix_available, c.high_or_critical), (c.critical, c.high, c.medium, c.low, c.unknown))
+        };
+        // 0101 and 0102 (both critical) on the host, 0105 (critical) on both images.
+        assert_eq!(counts().await, ((3, 3, 3, 3), (4, 0, 0, 0, 0)));
+        let mute = |key: &'static str| sqlx::query("INSERT INTO cs_triage (org_id, key, status) VALUES ($1, $2, 'muted')").bind(&org).bind(key).execute(&st.postgres);
+        mute("csm-vuln:OCSA-DEMO-2026-0105:sha256:aaa:example-musl").await.unwrap();
+        // 0105 is still open on the image that isn't running.
+        assert_eq!(counts().await, ((3, 2, 3, 3), (3, 0, 0, 0, 0)));
+        mute("csm-vuln:OCSA-DEMO-2026-0105:sha256:bbb:example-musl").await.unwrap();
+        assert_eq!(counts().await, ((2, 2, 2, 2), (2, 0, 0, 0, 0)));
     }
 }

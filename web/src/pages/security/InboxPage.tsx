@@ -175,7 +175,7 @@ function Findings({ data }: { data: NonNullable<ReturnType<typeof useSecurityInb
                     ? items.map((f) => (
                         <tr key={f.key} className="sec-finding-row">
                           <td colSpan={2}>
-                            <Link to={f.link}>{f.resources.join(', ') || f.title}</Link>
+                            <Link to={f.link}>{(f.resources.length > 3 ? `${f.resources.slice(0, 3).join(', ')} +${f.resources.length - 3} more` : f.resources.join(', ')) || f.title}</Link>
                             <div className="sec-tags">
                               {f.reasons.map((r) => (
                                 <span key={r} className="tag-chip">

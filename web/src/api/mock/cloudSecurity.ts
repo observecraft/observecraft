@@ -14,6 +14,9 @@ import type {
   MisconfigPage,
   MisconfigRuleStatus,
   ResourceCategory,
+  VulnExplore,
+  VulnExploreRequest,
+  VulnGroup,
 } from '../cloudSecurity/types';
 import { postureFindings, postureRules } from './cloudPosture';
 import { misconfigGaps } from './tagging';
@@ -258,8 +261,93 @@ export function allVulns(): InfraVulnerability[] {
 
 const keep = (s: string, f: FindingStatus) => f === 'all' || s === f;
 
-export async function vulnerabilities(status: FindingStatus): Promise<InfraVulnerability[]> {
-  return delay(allVulns().filter((v) => keep(v.status, status)));
+export async function vulnerabilities(status: FindingStatus, advisory?: string): Promise<InfraVulnerability[]> {
+  return delay(allVulns().filter((v) => keep(v.status, status) && (!advisory || v.advisoryId === advisory)));
+}
+
+/** The server's explorer (`cloud_security_explore.rs`) over the mock's occurrences. */
+const FACET_KEYS = ['severity', 'resource_type', '@package', 'ecosystem', 'os', 'host', 'env'];
+
+function field(v: InfraVulnerability, key: string): string[] {
+  const s: Record<string, (string | null | undefined)[]> = {
+    severity: [v.severity],
+    status: [v.status],
+    cve: [v.cve, v.advisoryId],
+    package: [v.package],
+    ecosystem: [v.ecosystem],
+    resource_type: [v.resourceKind],
+    resource: [v.resourceName],
+    host: [v.host],
+    os: [v.os],
+    env: [v.env],
+    running: [String(v.running)],
+    exploit_available: [String(v.exploitAvailable)],
+    fix_available: [String(!!v.fixed)],
+  };
+  return (s[key.replace(/^@/, '')] ?? []).filter((x): x is string => !!x);
+}
+
+const glob = (p: string, value: string) =>
+  new RegExp(
+    `^${p
+      .toLowerCase()
+      .split('*')
+      .map((x) => x.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+      .join('.*')}$`,
+  ).test(value.toLowerCase());
+
+export async function exploreVulnerabilities(req: VulnExploreRequest): Promise<VulnExplore> {
+  const ofStatus = allVulns().filter((v) => (req.status === 'all' ? true : v.status === (req.status || 'open')));
+  const hits = ofStatus
+    .filter(
+      (v) =>
+        req.terms.every((t) => {
+          const hit =
+            t.kind === 'text'
+              ? `${v.advisoryId} ${v.cve ?? ''} ${v.title} ${v.package} ${v.resourceName}`.toLowerCase().includes(t.text.toLowerCase())
+              : t.values.some((p) => field(v, t.key).some((f) => glob(p, f)));
+          return hit !== t.negate;
+        }) &&
+        (!req.running || v.running) &&
+        (!req.exploit || v.exploitAvailable) &&
+        (!req.fix || !!v.fixed) &&
+        (!req.severe || ['high', 'critical'].includes(v.severity)),
+    )
+    .sort((a, b) => RANK.indexOf(b.severity) - RANK.indexOf(a.severity) || (b.score ?? 0) - (a.score ?? 0) || a.key.localeCompare(b.key));
+  const facets = FACET_KEYS.map((key) => {
+    const m = new Map<string, number>();
+    for (const v of hits) for (const f of field(v, key)) m.set(f, (m.get(f) ?? 0) + 1);
+    return { key, values: [...m.entries()].map(([value, count]) => ({ value, count })).sort((a, b) => b.count - a.count || a.value.localeCompare(b.value)) };
+  });
+  const groups = new Map<string, InfraVulnerability[]>();
+  for (const v of hits) {
+    const k = req.group === 'package' ? `${v.ecosystem}:${v.package}@${v.version}` : req.group === 'resource' ? v.resourceId : req.group === 'none' ? v.key : v.advisoryId;
+    groups.set(k, [...(groups.get(k) ?? []), v]);
+  }
+  const out: VulnGroup[] = [...groups.entries()].slice(0, req.limit || 500).map(([key, items]) => {
+    const v = items[0];
+    return {
+      key,
+      advisoryId: v.advisoryId,
+      cve: v.cve,
+      title: v.title,
+      severity: v.severity,
+      score: v.score,
+      ecosystem: v.ecosystem,
+      package: v.package,
+      version: v.version,
+      fixed: v.fixed,
+      resourceId: v.resourceId,
+      resourceName: v.resourceName,
+      resourceKind: v.resourceKind,
+      os: v.os,
+      running: items.some((x) => x.running),
+      exploitAvailable: items.some((x) => x.exploitAvailable),
+      resources: new Set(items.map((x) => x.resourceId)).size,
+      vulnerabilities: new Set(items.map((x) => x.advisoryId)).size,
+    };
+  });
+  return delay({ total: ofStatus.length, groupsTotal: groups.size, groups: out, facets });
 }
 
 // ---------------------------------------------------------------- misconfigurations

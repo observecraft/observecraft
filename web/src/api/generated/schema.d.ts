@@ -2224,6 +2224,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cloud-security/vulnerabilities/explore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The Vulnerabilities page: its search, filters, facets and groups computed here, a page of groups returned. */
+        post: operations["cloud_security_vulnerabilities_explore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/code-security/advisories": {
         parameters: {
             query?: never;
@@ -16465,6 +16482,45 @@ export interface components {
              */
             sampleRate: number;
         };
+        ExploreRequest: {
+            /**
+             * @description Only with an exploit in CISA's catalog.
+             * @default false
+             */
+            exploit: boolean;
+            /**
+             * @description Only with a fixed version.
+             * @default false
+             */
+            fix: boolean;
+            /**
+             * @description vulnerability (default) | package | resource | none
+             * @default
+             */
+            group: string;
+            /**
+             * @description Groups returned (default 500); `groupsTotal` counts them all.
+             * @default 0
+             */
+            limit: number;
+            /**
+             * @description Only on running resources.
+             * @default false
+             */
+            running: boolean;
+            /**
+             * @description Only high and critical.
+             * @default false
+             */
+            severe: boolean;
+            /**
+             * @description open (default) | muted | all
+             * @default
+             */
+            status: string;
+            /** @default [] */
+            terms: components["schemas"]["Term"][];
+        };
         ExplorerSpan: {
             /** @description The client's address: `http.client_ip`, `client.address`, `network.client.ip` or `network.peer.address`. */
             clientIp: string;
@@ -26362,6 +26418,19 @@ export interface components {
             /** @description Tag key the variable filters on. */
             prefix: string;
         };
+        /** @description A search term as the page's query parser makes it: `key:value` (values ORed, `*` wildcards) or free text. */
+        Term: {
+            key: string;
+            /** @enum {string} */
+            kind: "tag";
+            negate: boolean;
+            values: string[];
+        } | {
+            /** @enum {string} */
+            kind: "text";
+            negate: boolean;
+            text: string;
+        };
         TestDelivery: {
             error?: string | null;
             recipient: string;
@@ -26829,6 +26898,57 @@ export interface components {
         };
         VolumeRequest: {
             range: components["schemas"]["TimeRange"];
+        };
+        VulnExplore: {
+            facets: components["schemas"]["VulnFacet"][];
+            groups: components["schemas"]["VulnGroup"][];
+            groupsTotal: number;
+            /** @description Occurrences of the status, before the terms and quick filters. */
+            total: number;
+        };
+        VulnFacet: {
+            key: string;
+            values: components["schemas"]["VulnFacetValue"][];
+        };
+        VulnFacetValue: {
+            count: number;
+            value: string;
+        };
+        /** @description A group of occurrences, described by its first (most severe) one. */
+        VulnGroup: {
+            advisoryId: string;
+            cve?: string | null;
+            ecosystem: string;
+            exploitAvailable: boolean;
+            fixed?: string | null;
+            key: string;
+            os: string;
+            package: string;
+            resourceId: string;
+            resourceKind: string;
+            resourceName: string;
+            /** @description Distinct resources and advisories in the group. */
+            resources: number;
+            /** @description Any occurrence on a running resource. */
+            running: boolean;
+            /** Format: double */
+            score?: number | null;
+            severity: string;
+            title: string;
+            version: string;
+            vulnerabilities: number;
+        };
+        VulnerabilityFilter: {
+            /**
+             * @description Only this advisory's occurrences (a page's drawer); the explorer groups the rest.
+             * @default null
+             */
+            advisory: string | null;
+            /**
+             * @description open (default) | muted | all
+             * @default
+             */
+            status: string;
         };
         VulnerabilityPrioritization: {
             exploitAvailable: number;
@@ -31431,7 +31551,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["FindingStatusFilter"];
+                "application/json": components["schemas"]["VulnerabilityFilter"];
             };
         };
         responses: {
@@ -31441,6 +31561,29 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InfraVulnerabilityList"];
+                };
+            };
+        };
+    };
+    cloud_security_vulnerabilities_explore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExploreRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VulnExplore"];
                 };
             };
         };

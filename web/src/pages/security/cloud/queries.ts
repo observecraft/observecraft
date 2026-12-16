@@ -4,6 +4,7 @@ import {
   getCloudSecuritySummary,
   getCve,
   listInfraPackages,
+  exploreInfraVulnerabilities,
   listInfraVulnerabilities,
   listMisconfigurations,
   listPostureScans,
@@ -13,6 +14,7 @@ import {
   triageFinding,
   type CveQuery,
   type FindingStatus,
+  type VulnExploreRequest,
 } from '../../../api/cloudSecurity/client';
 
 const keys = { all: ['cloud-security'] as const };
@@ -20,8 +22,12 @@ const keys = { all: ['cloud-security'] as const };
 export const useCloudSummary = () => useQuery({ queryKey: [...keys.all, 'summary'], queryFn: getCloudSecuritySummary, refetchInterval: 120_000 });
 export const useMisconfigurations = (status: FindingStatus) =>
   useQuery({ queryKey: [...keys.all, 'misconfigs', status], queryFn: () => listMisconfigurations(status), placeholderData: keepPreviousData });
-export const useInfraVulnerabilities = (status: FindingStatus) =>
-  useQuery({ queryKey: [...keys.all, 'vulns', status], queryFn: () => listInfraVulnerabilities(status), placeholderData: keepPreviousData });
+/** The Vulnerabilities page's groups and facets, computed by the server. */
+export const useVulnExplore = (req: VulnExploreRequest) =>
+  useQuery({ queryKey: [...keys.all, 'vulns', 'explore', req], queryFn: () => exploreInfraVulnerabilities(req), placeholderData: keepPreviousData });
+/** One advisory's occurrences, for a drawer. */
+export const useAdvisoryVulnerabilities = (advisory: string | null, status: FindingStatus) =>
+  useQuery({ queryKey: [...keys.all, 'vulns', status, advisory], queryFn: () => listInfraVulnerabilities(status, advisory!), enabled: !!advisory });
 export const useResourceCategories = () => useQuery({ queryKey: [...keys.all, 'resources'], queryFn: listResourceCategories });
 export const useInfraPackages = () => useQuery({ queryKey: [...keys.all, 'packages'], queryFn: listInfraPackages });
 export const useCves = (q: CveQuery) => useQuery({ queryKey: [...keys.all, 'cves', q], queryFn: () => searchCves(q), placeholderData: keepPreviousData });

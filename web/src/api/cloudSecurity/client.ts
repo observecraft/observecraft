@@ -3,6 +3,7 @@
 //   GET  /api/v1/cloud-security/summary             getCloudSecuritySummary
 //   POST /api/v1/cloud-security/misconfigurations   listMisconfigurations
 //   POST /api/v1/cloud-security/vulnerabilities     listInfraVulnerabilities
+//   POST /api/v1/cloud-security/vulnerabilities/explore exploreInfraVulnerabilities
 //   GET  /api/v1/cloud-security/resources           listResourceCategories
 //   GET  /api/v1/cloud-security/packages            listInfraPackages
 //   GET  /api/v1/cloud-security/cves                searchCves
@@ -14,7 +15,20 @@ import { API_MODE, get, post } from '../http';
 import * as mock from '../mock/cloudSecurity';
 import * as posture from '../mock/cloudPosture';
 import { expandInfraVulnerabilities } from './expand';
-import type { AdvisoryDetail, CloudSecuritySummary, CvePage, CveQuery, FindingStatus, InfraPackage, InfraVulnerability, MisconfigPage, PostureScans, ResourceCategory } from './types';
+import type {
+  AdvisoryDetail,
+  CloudSecuritySummary,
+  CvePage,
+  CveQuery,
+  FindingStatus,
+  InfraPackage,
+  InfraVulnerability,
+  MisconfigPage,
+  PostureScans,
+  ResourceCategory,
+  VulnExplore,
+  VulnExploreRequest,
+} from './types';
 
 export * from './types';
 
@@ -22,8 +36,10 @@ const live = API_MODE === 'live';
 
 export const getCloudSecuritySummary = (): Promise<CloudSecuritySummary> => (live ? get('/api/v1/cloud-security/summary', {}) : mock.summary());
 export const listMisconfigurations = (status: FindingStatus = 'open'): Promise<MisconfigPage> => (live ? post('/api/v1/cloud-security/misconfigurations', { status }) : mock.misconfigurations(status));
-export const listInfraVulnerabilities = (status: FindingStatus = 'open'): Promise<InfraVulnerability[]> =>
-  live ? post('/api/v1/cloud-security/vulnerabilities', { status }).then(expandInfraVulnerabilities) : mock.vulnerabilities(status);
+/** One advisory's occurrences (the pages' drawers); the explorer groups the others on the server. */
+export const listInfraVulnerabilities = (status: FindingStatus, advisory: string): Promise<InfraVulnerability[]> =>
+  live ? post('/api/v1/cloud-security/vulnerabilities', { status, advisory }).then(expandInfraVulnerabilities) : mock.vulnerabilities(status, advisory);
+export const exploreInfraVulnerabilities = (req: VulnExploreRequest): Promise<VulnExplore> => (live ? post('/api/v1/cloud-security/vulnerabilities/explore', req) : mock.exploreVulnerabilities(req));
 export const listResourceCategories = (): Promise<ResourceCategory[]> => (live ? get('/api/v1/cloud-security/resources', {}) : mock.resources());
 export const listInfraPackages = (): Promise<InfraPackage[]> => (live ? get('/api/v1/cloud-security/packages', {}) : mock.packages());
 export const searchCves = (q: CveQuery): Promise<CvePage> =>
