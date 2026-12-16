@@ -32,7 +32,7 @@ use crate::state::AppState;
 const LOCK_KEY: i64 = 0x0b5e_5e1f_0000_0001;
 /// The tables of each signal: (signal, table read, its table in `system.parts`, time column, org column).
 const SIGNALS: [(&str, &str, &str, &str, &str); 6] = [
-    ("logs", "oc.logs_read", "logs", "timestamp", "org_id"),
+    ("logs", "oc.logs_read", "logs_dedup", "timestamp", "org_id"),
     ("spans", "otel.otel_traces", "otel_traces", "Timestamp", "OrgId"),
     ("metric_points", "otel.metrics_samples", "metrics_samples", "TimeUnix", "OrgId"),
     ("rum", "otel.otel_rum", "otel_rum", "Timestamp", "OrgId"),
@@ -370,7 +370,7 @@ impl Collector {
             return;
         }
         let Some(brokers) = st.config.kafka_brokers.as_deref() else { return };
-        let stored: Vec<(String, i32, i64)> = match sqlx::query_as("SELECT topic, partition, next_offset FROM log_ingest_partitions").fetch_all(&st.postgres).await {
+        let stored = match stored_offsets(&st.postgres).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(error = %e, "self-monitoring: log ingest offsets");
@@ -533,6 +533,11 @@ async fn latest_offsets(brokers: &str, partitions: &[(String, i32, i64)]) -> Res
     Ok(out)
 }
 
+/// The offsets the servers stored up to, per partition; partitions not stored yet (NULL) have no lag to report.
+async fn stored_offsets(pg: &sqlx::PgPool) -> Result<Vec<(String, i32, i64)>, sqlx::Error> {
+    sqlx::query_as("SELECT topic, partition, next_offset FROM log_ingest_partitions WHERE next_offset IS NOT NULL").fetch_all(pg).await
+}
+
 /// Records not yet stored, per topic.
 fn consumer_lag(stored: &[(String, i32, i64)], latest: &HashMap<(String, i32), i64>) -> BTreeMap<String, i64> {
     let mut lag = BTreeMap::new();
@@ -682,6 +687,38 @@ async fn install_monitors(st: &AppState, org: &str, notify: &str) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A partition not stored yet (`next_offset` NULL) is left out of the lag instead of failing the read of every
+    /// offset. Live: skipped unless OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn partitions_not_stored_yet_are_left_out_of_the_lag() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let pg = &states[0].postgres;
+        let topic = format!("oc.test-offsets-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap());
+        sqlx::query("INSERT INTO log_ingest_partitions (topic, partition, next_offset) VALUES ($1, 0, 42), ($1, 1, NULL)").bind(&topic).execute(pg).await.unwrap();
+        let stored = stored_offsets(pg).await.unwrap();
+        assert_eq!(stored.into_iter().filter(|(t, _, _)| *t == topic).collect::<Vec<_>>(), vec![(topic.clone(), 0, 42)]);
+    }
+
+    /// Each signal's `system.parts` name is a table holding parts in the schema the migrations make (a view's name, as
+    /// `oc.logs` is since logs moved to `oc.logs_dedup`, leaves the signal out of usage and freshness), and each
+    /// signal's read runs. Live: skipped unless OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn every_signal_is_read_from_a_table_with_parts() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let tables: Vec<(String, String, String)> =
+            st.clickhouse.query("SELECT concat(database, '.', name), engine, create_table_query FROM system.tables WHERE database IN ('otel', 'oc')").fetch_all().await.unwrap();
+        for (signal, table, parts, time, org_col) in SIGNALS {
+            let stored = tables.iter().find(|(name, engine, _)| name.ends_with(&format!(".{parts}")) && engine.contains("MergeTree"));
+            assert!(stored.is_some(), "{signal}: no MergeTree table {parts}");
+            // A view must read the counted table (`oc.logs_read` reads `oc.logs_dedup`, not the legacy `oc.logs`).
+            if let Some((_, _, query)) = tables.iter().find(|(name, engine, _)| name == table && engine == "View") {
+                assert!(query.split(|c: char| c.is_whitespace() || c == '(' || c == ')').any(|w| w.ends_with(&format!(".{parts}"))), "{signal}: {table} doesn't read {parts}: {query}");
+            }
+            st.clickhouse.query(&usage_sql(table, time, org_col)).bind(0).bind(1).fetch_all::<UsageRow>().await.unwrap_or_else(|e| panic!("{signal}: {e}"));
+        }
+    }
 
     #[test]
     fn gauges_become_ingest_rows_of_the_operator_org() {
