@@ -47,7 +47,8 @@ const COUNTRY: &str = "SpanAttributes['network.client.geoip.country.iso_code']";
 const ENV: &str = "ResourceAttributes['deployment.environment']";
 const TYPES: &str = "arrayDistinct(arrayMap(x -> JSONExtractString(x, 'rule', 'tags', 'type'), JSONExtractArrayRaw(SpanAttributes['_dd.appsec.json'], 'triggers')))";
 const CATEGORIES: &str = "arrayDistinct(arrayMap(x -> JSONExtractString(x, 'rule', 'tags', 'category'), JSONExtractArrayRaw(SpanAttributes['_dd.appsec.json'], 'triggers')))";
-const ATTACK: &str = "SpanAttributes['_dd.appsec.json'] != ''";
+/// A span the WAF reported on. By key presence: the attribute key index skips the granules without one.
+const ATTACK: &str = "mapContains(SpanAttributes, '_dd.appsec.json')";
 const LOGIN_OK: &str = "SpanAttributes['appsec.events.users.login.success.track'] = 'true'";
 const LOGIN_FAIL: &str = "SpanAttributes['appsec.events.users.login.failure.track'] = 'true'";
 const BLOCKED: &str = "SpanAttributes['appsec.blocked'] = 'true'";
@@ -896,16 +897,24 @@ fn policy_of(service: &str, env: &str, policies: &[waf::WafRow]) -> (String, Str
     (MANAGED_POLICIES[0].1.to_string(), "monitoring".into())
 }
 
+/// `[count of day 0, …, count of day n-1]` of the spans matching `cond`, days of `DAY` from `start`: one `countIf`
+/// per day, as ClickHouse can't aggregate inside a lambda (`arrayMap(d -> countIf(…), range(n))`).
+fn daily_counts(cond: &str, start: i64, days: i64) -> String {
+    let ms = "toInt64(toUnixTimestamp64Milli(Timestamp))";
+    let counts: Vec<String> = (0..days).map(|d| format!("countIf({cond} AND {ms} >= {} AND {ms} < {})", start + d * DAY, start + (d + 1) * DAY)).collect();
+    format!("[{}]", counts.join(", "))
+}
+
 pub async fn services_of(st: &AppState, org: &str) -> Result<Vec<AppsecService>, ApiError> {
     let now = chrono::Utc::now().timestamp_millis();
     let start = now - now.rem_euclid(DAY) - 6 * DAY;
+    let days = daily_counts(&security(), start, 7);
     let rows: Vec<ServiceRow> = st
         .ch(org)
         .query(&format!(
             "SELECT ServiceName AS service, any({ENV}) AS env, any(ResourceAttributes['telemetry.sdk.language']) AS lang, toUInt8(max({ENABLED})) AS protected, \
-             countIf({}) AS sec, arrayMap(d -> countIf({} AND toInt64(toUnixTimestamp64Milli(Timestamp)) >= {start} + d * {DAY} AND toInt64(toUnixTimestamp64Milli(Timestamp)) < {start} + (d + 1) * {DAY}), range(7)) AS days \
+             countIf({}) AS sec, {days} AS days \
              FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL 7 DAY AND {ENTRY} GROUP BY service ORDER BY sec DESC, service",
-            security(),
             security()
         ))
         .fetch_all()
@@ -1171,8 +1180,9 @@ pub async fn denylist(State(st): State<AppState>, ctx: AuthContext) -> ApiResult
     } else {
         st.ch(&ctx.org_id)
             .query(&format!(
-                "SELECT {IP} AS ip, arrayMap(d -> countIf(toInt64(toUnixTimestamp64Milli(Timestamp)) >= {start} + d * {DAY} AND toInt64(toUnixTimestamp64Milli(Timestamp)) < {start} + (d + 1) * {DAY}), range(10)) AS days \
+                "SELECT {IP} AS ip, {} AS days \
                  FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= fromUnixTimestamp64Milli(?) AND {ENTRY} AND {} AND ip IN ? GROUP BY ip",
+                daily_counts("1", start, 10),
                 security()
             ))
             .bind(start)
@@ -1488,6 +1498,13 @@ mod tests {
         }
     }
 
+    /// Security traces are found by the presence of their keys, which the bloom filter index on the attributes' keys
+    /// answers per granule (a week of spans in a fraction of a second, not twenty seconds of reading every span).
+    #[test]
+    fn security_traces_are_found_through_the_attribute_key_index() {
+        assert_eq!(ATTACK, "mapContains(SpanAttributes, '_dd.appsec.json')");
+    }
+
     #[test]
     fn triggers_parse_datadogs_appsec_json() {
         let j = r#"{"triggers":[{"rule":{"id":"crs-942-100","name":"SQL Injection Attack","tags":{"type":"sql_injection","category":"attack_attempt"}},
@@ -1556,5 +1573,39 @@ mod tests {
         assert!(f.iter().any(|x| x.rule_id == "oc-api-001"));
         let groups = group_counts(st, &org, "@appsec.category:attack_attempt", &["@http.client_ip".to_string()], range).await.unwrap();
         assert_eq!(groups, vec![(vec!["203.0.113.7".to_string()], 30.0)]);
+        // Services with their security traces per day of the last 7 (today last).
+        let services = services_of(st, &org).await.unwrap();
+        let gateway = services.iter().find(|s| s.service == "api-gateway").unwrap();
+        assert_eq!(gateway.security_traces, 30);
+        assert_eq!((gateway.trend.len(), gateway.trend[6]), (7, 30));
+    }
+
+    /// A blocked IP shows its security traces per day of the last 10 (today last). Live: skipped unless
+    /// OC_TEST_CLICKHOUSE_URL and OC_TEST_POSTGRES_URL are set.
+    #[tokio::test]
+    async fn the_denylist_shows_each_ips_activity_per_day() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let ctx = crate::test_support::admin_of_new_org(st, "aapdeny").await;
+        let org = ctx.org_id.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let sqli = r#"{"triggers":[{"rule":{"id":"oc-942-100","name":"SQL injection attempt","tags":{"type":"sql_injection","category":"attack_attempt"}},"rule_matches":[]}]}"#;
+        st.ch(&org)
+            .query(&format!(
+                "INSERT INTO otel.otel_traces (Timestamp, TraceId, SpanId, SpanName, SpanKind, ServiceName, ResourceAttributes, SpanAttributes, Duration, StatusCode) \
+                 SELECT fromUnixTimestamp64Milli(toInt64({now} - 60000 + number * 100)), lower(hex(number + 1)), lower(hex(number + 1)), 'POST /api/orders', 'Server', 'api-gateway', \
+                        map('oc.org_id', '{org}'), map('http.client_ip', '203.0.113.7', '_dd.appsec.json', '{sqli}', 'appsec.event', 'true'), 1000000, 'Ok' FROM numbers(4)"
+            ))
+            .execute()
+            .await
+            .expect("insert spans");
+        sqlx::query("INSERT INTO appsec_denylist (org_id, kind, value, reason, source, created_by) VALUES ($1, 'ip', '203.0.113.7', 'attacks', 'manual', 'test')")
+            .bind(&org)
+            .execute(&st.postgres)
+            .await
+            .unwrap();
+        let Json(list) = denylist(State(st.clone()), ctx).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].activity.len(), list[0].activity[9]), (10, 4));
     }
 }
