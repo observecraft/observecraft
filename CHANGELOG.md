@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.31.2](https://github.com/observecraft/observecraft/compare/v0.31.1...v0.31.2) (2026-12-16)
+
+
+### Bug fixes
+
+* **appsec:** count security traces per day without aggregating in a lambda ([377827f](https://github.com/observecraft/observecraft/commit/377827f942be7fe430fad83555138dbc5457527c))
+* **assist:** offer the monitor status the search accepts (nodata) ([080de01](https://github.com/observecraft/observecraft/commit/080de0142a336d821538dd916725d2c90add7c1b))
+* **logs:** write the server's and intake's logs without colors outside a terminal ([a322da2](https://github.com/observecraft/observecraft/commit/a322da2bdf5359cfcbd24ef625a0211cf44a1207))
+* **metrics:** re-roll late buckets an hour per query ([59eab49](https://github.com/observecraft/observecraft/commit/59eab49537ef534310d668916fb578553a2c74fa))
+* **profiles:** store uploaded profiles in the otel database ([8c066fc](https://github.com/observecraft/observecraft/commit/8c066fc69cad94782882b8d085ef424217506f22))
+* **self-monitoring:** count logs in usage and report Kafka lag with partitions not stored yet ([1a89509](https://github.com/observecraft/observecraft/commit/1a8950971326c4ba843323128a89ba22cc456b48))
+
+
+### Performance
+
+* **cloud-security:** count, group and explore vulnerabilities in the database ([d96d61e](https://github.com/observecraft/observecraft/commit/d96d61e1d015ada215b9ecc811663339108dbb73))
+* **fleet:** read the agents' settings, not their whole inventory ([8d5dd81](https://github.com/observecraft/observecraft/commit/8d5dd8156bc91ce25b3114855f0ecaef8b4736c9))
+* **helm:** tune the bundled and operator Postgres ([77a0ed0](https://github.com/observecraft/observecraft/commit/77a0ed0d99b52617469844f68cddce64f42583c9))
+* **llm:** find LLM spans through the attribute key index and read every facet in one scan ([f0fbd3f](https://github.com/observecraft/observecraft/commit/f0fbd3f8ceb76a5db257da7ff6cd21992dd40b4c))
+* **web:** load pages with their route and cache built assets for good ([1dc3ecb](https://github.com/observecraft/observecraft/commit/1dc3ecb3368ea61f9eed2bb720867724f856bffa))
+
+
+### Documentation
+
+* keep environment and host names out of commit messages ([52dbe48](https://github.com/observecraft/observecraft/commit/52dbe48c8ad1973ae003af1a6f1fd564b2ca8520))
+
 ## [0.31.1](https://github.com/observecraft/observecraft/compare/v0.31.0...v0.31.1) (2026-12-11)
 
 
