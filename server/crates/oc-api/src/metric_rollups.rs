@@ -271,7 +271,8 @@ async fn release(pg: &sqlx::PgPool, org: &str) -> Result<(), sqlx::Error> {
 }
 
 /// The `[from, to)` runs of `step`-long buckets that hold the late `buckets` (epoch ms, any alignment) and lie before
-/// `frontier`: the job rolls up later ones anyway. Each run is re-rolled with one query.
+/// `frontier`: the job rolls up later ones anyway. Each run is re-rolled with one query, and covers [`CHUNK_MS`] at
+/// most, as the job's own steps do (a replayed day in one query exceeds ClickHouse's memory limit).
 fn repair_ranges(buckets: &[i64], frontier: i64, step: i64) -> Vec<(i64, i64)> {
     let mut starts: Vec<i64> = buckets.iter().map(|b| floor(*b, step)).filter(|b| *b < frontier).collect();
     starts.sort_unstable();
@@ -279,7 +280,7 @@ fn repair_ranges(buckets: &[i64], frontier: i64, step: i64) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = Vec::new();
     for b in starts {
         match out.last_mut() {
-            Some(run) if run.1 == b => run.1 = b + step,
+            Some(run) if run.1 == b && run.1 - run.0 < CHUNK_MS.max(step) => run.1 = b + step,
             _ => out.push((b, b + step)),
         }
     }
@@ -527,7 +528,14 @@ mod tests {
         const M5: i64 = FIVE_MINUTES_MS;
         let late = [3 * M5, 0, M5, M5, 3 * M5, 2 * HOUR_MS, 13 * M5];
         assert_eq!(repair_ranges(&late, HOUR_MS, M5), vec![(0, 2 * M5), (3 * M5, 4 * M5)], "at or past the frontier the job rolls them anyway");
-        assert_eq!(repair_ranges(&late, 3 * HOUR_MS, HOUR_MS), vec![(0, 3 * HOUR_MS)], "hours 0, 1 and 2 are one run");
+        assert_eq!(repair_ranges(&late, 3 * HOUR_MS, HOUR_MS), vec![(0, HOUR_MS), (HOUR_MS, 2 * HOUR_MS), (2 * HOUR_MS, 3 * HOUR_MS)], "a query covers an hour at most");
+        // A day of late 5-minute buckets (a replayed partition) is re-rolled an hour per query: one query over the
+        // whole run read half a billion samples and failed on ClickHouse's memory limit every minute.
+        let day: Vec<i64> = (0..288).map(|i| i * M5).collect();
+        let runs = repair_ranges(&day, 24 * HOUR_MS, M5);
+        assert_eq!(runs.len(), 24);
+        assert!(runs.iter().all(|(from, to)| to - from == HOUR_MS));
+        assert_eq!((runs[0].0, runs[23].1), (0, 24 * HOUR_MS));
         assert_eq!(repair_ranges(&[2 * HOUR_MS + M5], 3 * HOUR_MS, HOUR_MS), vec![(2 * HOUR_MS, 3 * HOUR_MS)], "a late 5-minute bucket re-rolls its hour");
         assert!(repair_ranges(&[], HOUR_MS, M5).is_empty());
     }
