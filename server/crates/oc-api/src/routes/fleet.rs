@@ -608,7 +608,8 @@ struct DdHost {
 }
 
 /// Every agent seen around `range`, and the hosts seen in host or cloud metrics (for coverage).
-async fn load_fleet(st: &AppState, org: &str, range: TimeRange) -> Result<(Vec<AgentRow>, BTreeSet<String>), ApiError> {
+/// `detail_of` names the host whose Agent's whole inventory is read (its page); the others' settings only.
+async fn load_fleet(st: &AppState, org: &str, range: TimeRange, detail_of: Option<&str>) -> Result<(Vec<AgentRow>, BTreeSet<String>), ApiError> {
     range.validate()?;
     let now = range.to.min(now_ms());
     let series = st
@@ -645,11 +646,13 @@ async fn load_fleet(st: &AppState, org: &str, range: TimeRange) -> Result<(Vec<A
         ))
         .fetch_all::<ServiceCheckRow>();
     let dd_hosts = sqlx::query_as::<_, DdHost>(
-        "SELECT host, agent_version, os, platform, host_tags, agent_checks, agent_check_runs, payload, agent_inventory, \
+        "SELECT host, agent_version, os, platform, host_tags, agent_checks, agent_check_runs, payload, \
+         CASE WHEN host = $2 THEN agent_inventory ELSE agent_settings END AS agent_inventory, \
          (EXTRACT(EPOCH FROM GREATEST(updated_at, COALESCE(checks_at, updated_at))) * 1000)::BIGINT AS metadata_at \
          FROM datadog_hosts WHERE org_id = $1",
     )
     .bind(org)
+    .bind(detail_of)
     .fetch_all(&st.postgres);
     let (series, service_checks, dd_hosts) =
         tokio::try_join!(async { series.await.map_err(ApiError::from) }, async { service_checks.await.map_err(ApiError::from) }, async { dd_hosts.await.map_err(ApiError::from) })?;
@@ -825,7 +828,7 @@ fn versions(agents: &[&FleetAgent]) -> Vec<FleetVersion> {
 /// The fleet's agents and collectors, with summary cards, versions and facets.
 #[utoipa::path(post, path = "/api/v1/fleet/agents", operation_id = "fleet_agents", request_body = FleetSearchRequest, responses((status = 200, body = FleetPage)), tag = "fleet")]
 pub async fn agents(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json<FleetSearchRequest>) -> ApiResult<FleetPage> {
-    let (rows, metric_hosts) = load_fleet(&st, &org, req.range).await?;
+    let (rows, metric_hosts) = load_fleet(&st, &org, req.range, None).await?;
     let all: Vec<&FleetAgent> = rows.iter().map(|r| &r.agent).collect();
     let agent_hosts: BTreeSet<String> = all.iter().map(|a| a.hostname.clone()).collect();
     let latest = latest_by_kind(all.iter().copied());
@@ -893,7 +896,7 @@ fn agent_log_services(kind: FleetAgentKind) -> Vec<String> {
 /// One agent: its checks, sanitised configuration and recent errors from its own logs.
 #[utoipa::path(post, path = "/api/v1/fleet/agent", operation_id = "fleet_agent", request_body = FleetAgentRequest, responses((status = 200, body = FleetAgentDetail), (status = 404, body = crate::error::ErrorBody)), tag = "fleet")]
 pub async fn agent(State(st): State<AppState>, OrgId(org): OrgId, access: LogAccess, Json(req): Json<FleetAgentRequest>) -> ApiResult<FleetAgentDetail> {
-    let (rows, _) = load_fleet(&st, &org, req.range).await?;
+    let (rows, _) = load_fleet(&st, &org, req.range, req.id.strip_prefix("datadog_agent:")).await?;
     let row = rows.into_iter().find(|r| r.agent.id == req.id).ok_or_else(|| ApiError::NotFound(format!("Agent {} has not reported in this time range", req.id)))?;
     let services = agent_log_services(row.agent.kind);
     let terms = vec![
@@ -943,7 +946,7 @@ pub struct FleetConfigurationsRequest {
 /// Agents grouped by identical integrations and settings (sanitised).
 #[utoipa::path(post, path = "/api/v1/fleet/configurations", operation_id = "fleet_configurations", request_body = FleetConfigurationsRequest, responses((status = 200, body = Vec<FleetProfile>)), tag = "fleet")]
 pub async fn configurations(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json<FleetConfigurationsRequest>) -> ApiResult<Vec<FleetProfile>> {
-    let (rows, _) = load_fleet(&st, &org, req.range).await?;
+    let (rows, _) = load_fleet(&st, &org, req.range, None).await?;
     let settings: Vec<BTreeMap<String, String>> = rows
         .iter()
         .map(|r| match r.agent.kind {
@@ -1010,6 +1013,38 @@ mod tests {
         assert_eq!((c.status, c.message.as_deref(), c.instances), (FleetCheckStatus::Error, Some("connection refused"), 2));
         assert!(check_on_host(&runs, "gatekeeper").is_none(), "a host not running the check isn't listed");
         assert!(check_on_host(&[run("vault", "initialization", "ERROR", "bad config")], "vault").unwrap().load_error);
+    }
+
+    /// The Agent's inventory is kept whole for one agent's page, and the lists read its settings only (the large
+    /// configuration texts and diagnostics left out by the `agent_settings` column). Live: skipped unless
+    /// OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn lists_read_the_agents_settings_and_an_agents_page_its_whole_inventory() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "fleet-settings").await;
+        let inventory = json!({
+            "feature_cws_enabled": true,
+            "install_method_tool": "helm",
+            "full_configuration": "api_key: \"***\"\nlogs_enabled: true\n",
+            "provided_configuration": "logs_enabled: true\n",
+            "diagnostics": {"connectivity": "ok"},
+        });
+        sqlx::query("INSERT INTO datadog_hosts (org_id, host, agent_version, payload, agent_check_runs, agent_inventory, checks_at) VALUES ($1, 'i-0a1b2c3d4e5f60001', '7.84.6', '{}', '[]', $2, now())")
+            .bind(&org)
+            .bind(&inventory)
+            .execute(&st.postgres)
+            .await
+            .unwrap();
+        let settings: Value = sqlx::query_scalar("SELECT agent_settings FROM datadog_hosts WHERE org_id = $1").bind(&org).fetch_one(&st.postgres).await.unwrap();
+        assert_eq!(settings, json!({"feature_cws_enabled": true, "install_method_tool": "helm"}));
+        let range = TimeRange { from: now_ms() - 3_600_000, to: now_ms() };
+        let Json(profiles) = configurations(State(st.clone()), OrgId(org.clone()), Json(FleetConfigurationsRequest { range })).await.unwrap();
+        assert_eq!(profiles[0].settings.get("feature_cws_enabled").map(String::as_str), Some("true"));
+        let (rows, _) = load_fleet(st, &org, range, Some("i-0a1b2c3d4e5f60001")).await.unwrap();
+        assert!(rows[0].config.as_ref().unwrap().get("configuration").is_some(), "an agent's page shows its configuration");
+        let (rows, _) = load_fleet(st, &org, range, None).await.unwrap();
+        assert!(rows[0].config.as_ref().unwrap().get("configuration").is_none(), "lists don't read it");
     }
 
     /// The hosts whose Agent runs a check, from the org's host metadata only.

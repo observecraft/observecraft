@@ -769,7 +769,8 @@ struct HostRow {
 /// Every Agent of the org that reported host metadata in the last day.
 pub async fn agents(st: &AppState, org: &str) -> Result<Vec<CsmAgent>, sqlx::Error> {
     let rows: Vec<HostRow> = sqlx::query_as(
-        "SELECT host, agent_version, os, platform, host_tags, payload, agent_inventory, (extract(epoch FROM updated_at) * 1000)::bigint AS updated_at \
+        // The inventory's settings (its scalar keys), not its configuration texts.
+        "SELECT host, agent_version, os, platform, host_tags, payload, agent_settings AS agent_inventory, (extract(epoch FROM updated_at) * 1000)::bigint AS updated_at \
          FROM datadog_hosts WHERE org_id = $1 AND updated_at > now() - interval '1 day' ORDER BY host",
     )
     .bind(org)
