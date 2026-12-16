@@ -557,7 +557,9 @@ browser (live and, where relevant, mock mode).
   hostname and ID seen there with neutral ones.
 - **S3 storage is RustFS**, never MinIO (compose, archives, tests, docs). Publish its S3 port away from ClickHouse's
   9000 (e.g. `9100:9000`) and use path-style URLs.
-- **Commits** follow Conventional Commits (`feat(apm): …`, `fix(monitors): …`); so do PR titles. Prefer rebase merge to
+- **Commits** follow Conventional Commits (`feat(apm): …`, `fix(monitors): …`); so do PR titles. Commit messages and
+  PR descriptions never name real environments or hosts: no deployment's domain or DNS name, cluster, namespace,
+  account id or environment name; describe the setup instead ("a cluster with ~1,000 images"). Prefer rebase merge to
   preserve individual commits while keeping main linear; squash merge remains available when intentionally condensing
   a branch. Release-please reads the commits on main to produce versions and changelogs (see "Releases" in `CONTRIBUTING.md`).
 - **Dependencies** must pass `cargo deny check licenses` (`server/deny.toml`) and the web license allowlist in `ci.yml`.
