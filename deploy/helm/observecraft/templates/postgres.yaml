@@ -31,6 +31,11 @@ spec:
       containers:
         - name: postgres
           image: {{ include "oc.imageOf" (list . $pg.bundled.image) }}
+          {{- with $pg.parameters }}
+          {{- $settings := list }}
+          {{- range $k, $v := . }}{{ $settings = append $settings (printf "\"-c\", %s" (printf "%s=%v" $k $v | quote)) }}{{ end }}
+          args: [{{ join ", " $settings }}]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -103,6 +108,13 @@ spec:
     {{- with .Values.global.storageClass }}
     storageClass: {{ . }}
     {{- end }}
+  {{- with $pg.parameters }}
+  postgresql:
+    parameters:
+      {{- range $k, $v := . }}
+      {{ $k }}: {{ $v | toString | quote }}
+      {{- end }}
+  {{- end }}
   resources:
     {{- toYaml $pg.operator.resources | nindent 4 }}
 {{- end }}

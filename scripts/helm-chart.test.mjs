@@ -252,3 +252,17 @@ test('slack: the Slack app’s credentials come from the secret (optional keys),
   assert.ok(pub.ok, pub.err);
   assert.match(server(pub.out), /name: OC_SLACK_PUBLIC_URL, value: "https:\/\/oc-public.example.com"/);
 });
+
+test('Postgres is tuned for the server reads: shared buffers and work memory, bundled and operator', { skip: !hasHelm }, () => {
+  const bundled = render([], ['postgres']);
+  assert.ok(bundled.ok, bundled.err);
+  const sts = doc(bundled.out, 'StatefulSet', 'oc-observecraft-postgres');
+  assert.match(sts, /args: \[.*"-c", "shared_buffers=512MB".*\]/);
+  assert.match(sts, /"-c", "work_mem=16MB"/);
+  const tuned = render(['postgres.parameters.work_mem=32MB'], ['postgres']);
+  assert.match(doc(tuned.out, 'StatefulSet', 'oc-observecraft-postgres'), /"-c", "work_mem=32MB"/);
+  const operator = render(['postgres.mode=operator'], ['postgres']);
+  assert.ok(operator.ok, operator.err);
+  const cluster = doc(operator.out, 'Cluster', 'oc-observecraft-postgres');
+  assert.match(cluster, /postgresql:\n\s+parameters:\n(\s+\S+: "\S+"\n)*\s+shared_buffers: "512MB"/);
+});

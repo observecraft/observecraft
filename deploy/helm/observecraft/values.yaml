@@ -360,6 +360,13 @@ postgres:
   mode: bundled
   database: observecraft
   user: observecraft
+  # -- Server settings, bundled and operator modes (Postgres' defaults are for a small machine: 128MB of shared
+  # buffers re-read the SBOM packages from disk on every Cloud Security page). Keep shared_buffers about a quarter of
+  # the memory limit.
+  parameters:
+    shared_buffers: 512MB
+    effective_cache_size: 1536MB
+    work_mem: 16MB
   bundled:
     image:
       repository: postgres
