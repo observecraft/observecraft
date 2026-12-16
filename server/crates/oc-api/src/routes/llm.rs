@@ -404,21 +404,48 @@ pub async fn facets(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Js
         value: String,
         count: u64,
     }
+    #[derive(clickhouse::Row, Deserialize)]
+    struct DV {
+        dim: String,
+        value: String,
+        count: u64,
+    }
     let dims: Vec<String> = if req.dimensions.is_empty() { dimensions().into_iter().map(|d| d.0.to_string()).collect() } else { req.dimensions.clone() };
+    // A facet with a selection of its own ignores it, so reads apart; the others share one scan of the spans (reading
+    // their attributes once, not once per facet: a day of spans is tens of gigabytes).
+    let (own, shared): (Vec<String>, Vec<String>) = dims.into_iter().partition(|d| req.q.filters.get(d).is_some_and(|v| !v.is_empty()));
     let mut jobs = Vec::new();
-    for d in dims {
+    for d in own {
         let expr = dimension(&d)?;
         let (w, params) = where_clause(&req.q, Some(&d))?;
         let st = st.clone();
         let org = org.clone();
-        jobs.push(async move {
+        jobs.push(futures::future::Either::Left(async move {
             let sql =
                 format!("SELECT toString({expr}) AS value, count() AS count FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND {w} AND value != '' GROUP BY value ORDER BY count DESC LIMIT 50");
             let rows = bind(st.ch(&org).query(&sql), &params).fetch_all::<V>().await?;
-            Ok::<_, ApiError>((d, rows.into_iter().map(|v| SpanFacetValue { value: v.value, count: v.count }).collect::<Vec<_>>()))
-        });
+            Ok::<_, ApiError>(vec![(d, rows.into_iter().map(|v| SpanFacetValue { value: v.value, count: v.count }).collect::<Vec<_>>())])
+        }));
     }
-    Ok(Json(LlmFacets { facets: futures::future::try_join_all(jobs).await?.into_iter().collect() }))
+    if !shared.is_empty() {
+        let pairs = shared.iter().map(|d| Ok(format!("tuple('{d}', toString({}))", dimension(d)?))).collect::<Result<Vec<_>, ApiError>>()?.join(", ");
+        let (w, params) = where_clause(&req.q, None)?;
+        let st = st.clone();
+        let org = org.clone();
+        jobs.push(futures::future::Either::Right(async move {
+            let sql = format!(
+                "SELECT p.1 AS dim, p.2 AS value, count() AS count FROM (SELECT arrayJoin([{pairs}]) AS p FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND {w}) \
+                 WHERE value != '' GROUP BY dim, value ORDER BY dim, count DESC, value LIMIT 50 BY dim"
+            );
+            let rows = bind(st.ch(&org).query(&sql), &params).fetch_all::<DV>().await?;
+            let mut out: BTreeMap<String, Vec<SpanFacetValue>> = shared.into_iter().map(|d| (d, vec![])).collect();
+            for r in rows {
+                out.entry(r.dim).or_default().push(SpanFacetValue { value: r.value, count: r.count });
+            }
+            Ok::<_, ApiError>(out.into_iter().collect())
+        }));
+    }
+    Ok(Json(LlmFacets { facets: futures::future::try_join_all(jobs).await?.into_iter().flatten().collect() }))
 }
 
 // ================================================================ trace list
@@ -884,6 +911,40 @@ mod tests {
 
     fn q(query: &str, filters: &[(&str, &[&str])]) -> LlmQuery {
         LlmQuery { range: TimeRange { from: 1_000, to: 61_000 }, query: query.into(), filters: filters.iter().map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect())).collect() }
+    }
+
+    /// Each facet counts the LLM spans matching the other selections, its own left out. Live: skipped unless
+    /// OC_TEST_CLICKHOUSE_URL and OC_TEST_POSTGRES_URL are set.
+    #[tokio::test]
+    async fn facets_count_llm_spans_ignoring_their_own_selection() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "llmfacets").await;
+        let now = crate::routes::metrics::now_ms();
+        st.ch(&org)
+            .query(&format!(
+                "INSERT INTO otel.otel_traces (Timestamp, TraceId, SpanId, SpanName, SpanKind, ServiceName, ResourceAttributes, SpanAttributes, Duration, StatusCode) \
+                 SELECT fromUnixTimestamp64Milli(toInt64({now} - 60000 + number * 100)), lower(hex(number + 1)), lower(hex(number + 1)), 'chat', 'Client', 'support-assistant', \
+                        map('oc.org_id', '{org}'), \
+                        multiIf(number = 3, map('http.method', 'GET'), map('gen_ai.system', 'openai', 'gen_ai.request.model', if(number = 2, 'claude', 'gpt-4o'))), 1000000, \
+                        if(number = 1, 'Error', 'Ok') FROM numbers(4)"
+            ))
+            .execute()
+            .await
+            .expect("insert spans");
+        let request = |filters: &[(&str, &[&str])]| {
+            let mut query = q("", filters);
+            query.range = TimeRange { from: now - 3_600_000, to: now + 60_000 };
+            LlmFacetsRequest { q: query, dimensions: vec!["model".into(), "status".into(), "service".into()] }
+        };
+        let counts = |f: &LlmFacets, d: &str| f.facets[d].iter().map(|v| (v.value.clone(), v.count)).collect::<Vec<_>>();
+        let Json(all) = facets(State(st.clone()), OrgId(org.clone()), Json(request(&[]))).await.unwrap();
+        assert_eq!(counts(&all, "model"), vec![("gpt-4o".to_string(), 2), ("claude".to_string(), 1)]);
+        assert_eq!(counts(&all, "status"), vec![("ok".to_string(), 2), ("error".to_string(), 1)]);
+        assert_eq!(counts(&all, "service"), vec![("support-assistant".to_string(), 3)]);
+        let Json(claude) = facets(State(st.clone()), OrgId(org.clone()), Json(request(&[("model", &["claude"])]))).await.unwrap();
+        assert_eq!(counts(&claude, "model"), counts(&all, "model"), "the model facet ignores its own selection");
+        assert_eq!(counts(&claude, "status"), vec![("ok".to_string(), 1)]);
     }
 
     #[test]

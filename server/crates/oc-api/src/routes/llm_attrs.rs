@@ -85,9 +85,11 @@ pub fn first_sql(keys: &[&str]) -> String {
     out
 }
 
-/// The span is an LLM span.
+/// The span is an LLM span: it carries a marker key, or Datadog's `span.type:llm`. Keys are matched by presence
+/// (`mapContains`), which the bloom filter index on the attributes' keys answers per granule: LLM spans are a fraction
+/// of a percent of all spans, and a value check (`!= ''`) would read every span's attributes.
 pub fn is_llm_sql() -> String {
-    let mut parts: Vec<String> = MARKER_KEYS.iter().map(|k| format!("{} != ''", attr(k))).collect();
+    let mut parts: Vec<String> = MARKER_KEYS.iter().map(|k| format!("mapContains(SpanAttributes, '{k}')")).collect();
     parts.push(format!("{} = 'llm'", attr("span.type")));
     format!("({})", parts.join(" OR "))
 }
@@ -183,8 +185,9 @@ fn first<'a>(attrs: &'a HashMap<String, String>, keys: &[&str]) -> &'a str {
     keys.iter().filter_map(|k| attrs.get(*k)).map(String::as_str).find(|v| !v.is_empty()).unwrap_or("")
 }
 
+/// [`is_llm_sql`] on a span's attributes.
 pub fn is_llm(attrs: &HashMap<String, String>) -> bool {
-    MARKER_KEYS.iter().any(|k| attrs.get(*k).is_some_and(|v| !v.is_empty())) || attrs.get("span.type").is_some_and(|v| v == "llm")
+    MARKER_KEYS.iter().any(|k| attrs.contains_key(*k)) || attrs.get("span.type").is_some_and(|v| v == "llm")
 }
 
 pub fn normalize_kind(raw: &str) -> String {
@@ -615,6 +618,15 @@ mod tests {
     }
 
     #[test]
+    fn a_span_is_llm_when_it_carries_a_marker_key_as_in_sql() {
+        let attrs = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<HashMap<_, _>>();
+        assert!(is_llm(&attrs(&[("gen_ai.system", "openai")])));
+        assert!(is_llm(&attrs(&[("gen_ai.system", "")])), "present, as mapContains finds it");
+        assert!(is_llm(&attrs(&[("span.type", "llm")])));
+        assert!(!is_llm(&attrs(&[("span.type", "web"), ("http.method", "GET")])));
+    }
+
+    #[test]
     fn sql_expressions_cover_every_key() {
         let k = kind_sql();
         assert!(k.starts_with("transform(lower(multiIf("));
@@ -622,6 +634,12 @@ mod tests {
         let m = first_sql(MODEL_KEYS);
         assert_eq!(m.matches("!= ''").count(), MODEL_KEYS.len());
         assert!(is_llm_sql().contains("SpanAttributes['span.type'] = 'llm'"));
+        // The marker keys are matched by presence, which the bloom filter index on the attributes' keys skips
+        // granules with (a day of spans is read in a third of a second instead of seconds).
+        for k in MARKER_KEYS {
+            assert!(is_llm_sql().contains(&format!("mapContains(SpanAttributes, '{k}')")), "{k}");
+        }
+        assert!(!is_llm_sql().contains("!= ''"), "a value check keeps the index from skipping granules");
         assert!(input_tokens_sql().contains("JSONExtractFloat(SpanAttributes['_ml_obs.metrics'], 'input_tokens')"));
     }
 }
