@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.3](https://github.com/observecraft/observecraft/compare/v0.31.2...v0.31.3) (2026-12-16)
+
+
+### Dependencies
+
+* bump the actions group across 1 directory with 6 updates ([549741f](https://github.com/observecraft/observecraft/commit/549741fccf2515213ff4e597a3f6b062b21dae23))
+
 ## [0.31.2](https://github.com/observecraft/observecraft/compare/v0.31.1...v0.31.2) (2026-12-16)
 
 
