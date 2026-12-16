@@ -850,7 +850,8 @@ fn test_state(cfg: Config) -> Shared {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).init();
+    // Colors only on a terminal: in a container they'd hide the level from log collectors.
+    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())).init();
     let cfg = Config::from_env();
     // Lazy: the intake starts (and answers 503) while Postgres isn't reachable yet.
     let pg = PgPoolOptions::new()
