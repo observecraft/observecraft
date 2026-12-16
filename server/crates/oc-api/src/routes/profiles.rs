@@ -410,37 +410,40 @@ pub async fn ingest(State(st): State<AppState>, headers: HeaderMap, mut form: Mu
     if files.is_empty() || start == 0 {
         return StatusCode::BAD_REQUEST;
     }
-    let result = async {
-        let mut insert = st.clickhouse.insert::<ProfileRow>("otel.profiles").await?;
-        for (attachment, pprof) in files {
-            insert
-                .write(&ProfileRow {
-                    org_id: org.clone(),
-                    start,
-                    end,
-                    service: service.clone(),
-                    env: env.clone(),
-                    version: version.clone(),
-                    host: host.clone(),
-                    language: language.clone(),
-                    runtime_id: runtime_id.clone(),
-                    attachment,
-                    tags: tags.clone(),
-                    sample_totals: decode_pprof(&pprof).map(|p| totals(&p)).unwrap_or_default(),
-                    pprof,
-                })
-                .await?;
-        }
-        insert.end().await
-    }
-    .await;
-    match result {
+    let rows = files
+        .into_iter()
+        .map(|(attachment, pprof)| ProfileRow {
+            org_id: org.clone(),
+            start,
+            end,
+            service: service.clone(),
+            env: env.clone(),
+            version: version.clone(),
+            host: host.clone(),
+            language: language.clone(),
+            runtime_id: runtime_id.clone(),
+            attachment,
+            tags: tags.clone(),
+            sample_totals: decode_pprof(&pprof).map(|p| totals(&p)).unwrap_or_default(),
+            pprof,
+        })
+        .collect();
+    match store(&st, rows).await {
         Ok(()) => StatusCode::ACCEPTED,
         Err(e) => {
             tracing::warn!(error = %e, "storing profile failed");
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
+}
+
+/// Writes an upload's pprof files to `otel.profiles` (the client quotes a table name whole: the database is set apart).
+async fn store(st: &AppState, rows: Vec<ProfileRow>) -> Result<(), clickhouse::error::Error> {
+    let mut insert = st.clickhouse.clone().with_database("otel").insert::<ProfileRow>("profiles").await?;
+    for row in &rows {
+        insert.write(row).await?;
+    }
+    insert.end().await
 }
 
 // ================================================================ API
@@ -1153,5 +1156,33 @@ mod tests {
         assert_eq!(nanos("1970-01-01T00:00:01Z"), Some(1_000_000_000));
         assert_eq!(nanos("2026-10-26T09:31:20.5Z"), Some(1_793_007_080_500_000_000));
         assert_eq!(tag_pairs("service:dd-checkout,env:dev"), vec![("service".into(), "dd-checkout".into()), ("env".into(), "dev".into())]);
+    }
+
+    /// An upload's pprof files are stored in `otel.profiles` (the table is in the `otel` database, not the client's
+    /// default one). Live: skipped unless OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.
+    #[tokio::test]
+    async fn uploaded_profiles_are_stored() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "prof").await;
+        let start = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        let row = ProfileRow {
+            org_id: org.clone(),
+            start,
+            end: start + 60_000_000_000,
+            service: "storefront-api".into(),
+            env: "prod".into(),
+            version: "1.42.0".into(),
+            host: "i-0a1b2c3d4e5f60001".into(),
+            language: "go".into(),
+            runtime_id: "rt-1".into(),
+            attachment: "cpu.pprof".into(),
+            tags: vec![("service".into(), "storefront-api".into())],
+            sample_totals: vec![("cpu-time".into(), 10)],
+            pprof: profile().encode_to_vec(),
+        };
+        store(st, vec![row]).await.unwrap();
+        let n: u64 = st.ch(&org).query("SELECT count() FROM otel.profiles WHERE OrgId = {oc_org:String}").fetch_one().await.unwrap();
+        assert_eq!(n, 1);
     }
 }
