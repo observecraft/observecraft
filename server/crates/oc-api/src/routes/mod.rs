@@ -2782,6 +2782,7 @@ mod tests {
             ("rum_analytics.rs", include_str!("rum_analytics.rs")),
             ("rum_replay.rs", include_str!("rum_replay.rs")),
             ("cloud_security.rs", include_str!("cloud_security.rs")),
+            ("../spa.rs", include_str!("../spa.rs")),
             ("appsec.rs", include_str!("appsec.rs")),
             ("log_migration.rs", include_str!("log_migration.rs")),
             ("personal.rs", include_str!("personal.rs")),

@@ -45,6 +45,7 @@ mod posture;
 mod routes;
 mod s3;
 mod sds;
+mod spa;
 mod self_monitoring;
 mod spl;
 mod standard_attributes;
@@ -60,7 +61,6 @@ use anyhow::Context;
 use axum::http::{header, HeaderValue, Method};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
-use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 use utoipa::OpenApi;
@@ -316,8 +316,7 @@ async fn main() -> anyhow::Result<()> {
     let mut app = routes::app(state.clone()).with_state(state);
     if let Some(dist) = &cfg.web_dist {
         // Serve the built SPA; unknown paths fall back to index.html for client-side routing.
-        let index = format!("{dist}/index.html");
-        app = app.fallback_service(ServeDir::new(dist).fallback(ServeFile::new(index)));
+        app = app.fallback_service(spa::router(dist));
     }
     let app = app
         .layer(cors)
