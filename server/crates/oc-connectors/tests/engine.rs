@@ -598,7 +598,9 @@ async fn a_token_exchange_can_sign_its_login_with_a_jwt() {
     engine::run(&pkg.manifest, &pkg.manifest.streams[0], &conn(&pkg), StreamState::default(), NOW, &rt, None).await.unwrap();
     let reqs = transport.requests.lock().unwrap();
     assert!(reqs[0].header("authorization").unwrap().starts_with("Bearer ey"), "the app's JWT");
+    assert_eq!(reqs[0].header("user-agent"), Some(engine::USER_AGENT), "GitHub refuses the login request without one");
     assert_eq!(reqs[1].header("authorization"), Some("token ghs_installation"));
+    assert_eq!(reqs[1].header("user-agent"), Some(engine::USER_AGENT));
 }
 
 #[tokio::test]

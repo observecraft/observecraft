@@ -322,7 +322,8 @@ pub async fn prepare(auth: &Auth, scope: &Map<String, Value>, cache_key: &str, t
                     if let Some(j) = &x.jwt {
                         ls.insert("auth".into(), json!({ "jwt": jwt(j, scope, now_ms)? }));
                     }
-                    let req = crate::request::build(&x.request, &ls, &[])?;
+                    // The login request is a request like any other: APIs such as GitHub's refuse one without a User-Agent.
+                    let req = crate::request::build(&x.request, &ls, &[("User-Agent".into(), crate::engine::USER_AGENT.into())])?;
                     let resp = transport.send(&req).await?;
                     if !(200..300).contains(&resp.status) {
                         return Err(format!("the login request was refused (HTTP {})", resp.status));
