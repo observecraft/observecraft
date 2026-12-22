@@ -175,6 +175,36 @@ async fn a_token_exchange_captures_a_base_url_and_a_token() {
 }
 
 #[tokio::test]
+async fn a_token_exchange_login_carries_the_connectors_user_agent() {
+    // APIs such as GitHub's refuse any request without a User-Agent, the login one included.
+    let f = fixture(&format!(
+        "auth:\n  kind: token_exchange\n  request: {{ method: POST, url: 'https://login.example.com/logon', body: {{ username: me, password: '{{{{ secrets.token }}}}' }} }}\n  capture: {{ token: '{{{{ response.ManagerToken }}}}' }}\n  headers: {{ Authorization: 'Bearer {{{{ auth.token }}}}' }}\n{}{}",
+        stream("    request: { url: '{{ config.base_url }}/v1/events' }\n"),
+        mock("    - { method: POST, url: 'https://login.example.com/logon', body: { ManagerToken: mt-1 } }\n    - { url: 'https://api.example.com/v1/events', body: [{ id: a }] }")
+    ));
+    f.run(StreamState::default(), NOW).await.unwrap();
+    let reqs = f.requests();
+    assert_eq!(reqs.len(), 2, "the login, then the events");
+    assert!(reqs[0].url.contains("login.example.com"), "the first request is the login: {:?}", reqs[0]);
+    assert_eq!(reqs[0].header("user-agent"), Some(engine::USER_AGENT), "the login request");
+    assert_eq!(reqs[1].header("user-agent"), Some(engine::USER_AGENT), "the collection request");
+}
+
+#[tokio::test]
+async fn a_login_request_may_set_its_own_user_agent() {
+    // The manifest's header wins over the default, for the login only: collection keeps the connector's.
+    let f = fixture(&format!(
+        "auth:\n  kind: token_exchange\n  request: {{ method: POST, url: 'https://login.example.com/logon', headers: {{ User-Agent: custom-login/2 }}, body: {{ username: me, password: '{{{{ secrets.token }}}}' }} }}\n  capture: {{ token: '{{{{ response.ManagerToken }}}}' }}\n  headers: {{ Authorization: 'Bearer {{{{ auth.token }}}}' }}\n{}{}",
+        stream("    request: { url: '{{ config.base_url }}/v1/events' }\n"),
+        mock("    - { method: POST, url: 'https://login.example.com/logon', body: { ManagerToken: mt-1 } }\n    - { url: 'https://api.example.com/v1/events', body: [{ id: a }] }")
+    ));
+    f.run(StreamState::default(), NOW).await.unwrap();
+    let reqs = f.requests();
+    assert_eq!(reqs[0].header("user-agent"), Some("custom-login/2"));
+    assert_eq!(reqs[1].header("user-agent"), Some(engine::USER_AGENT));
+}
+
+#[tokio::test]
 async fn refused_credentials_fail_the_run_without_echoing_secrets() {
     let f = fixture(&format!(
         "auth: {{ kind: bearer, token: '{{{{ secrets.token }}}}' }}\n{}{}",
