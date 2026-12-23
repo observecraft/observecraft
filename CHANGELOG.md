@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.31.3](https://github.com/observecraft/observecraft/compare/v0.31.2...v0.31.3) (2026-12-23)
+
+
+### Bug fixes
+
+* **connectors:** send a User-Agent with the token exchange login request ([aad74be](https://github.com/observecraft/observecraft/commit/aad74be8e33300f7e261f64159377cc8d6bf2126)), refs [#213](https://github.com/observecraft/observecraft/issues/213)
+
+
+### Dependencies
+
+* bump the actions group across 1 directory with 6 updates ([549741f](https://github.com/observecraft/observecraft/commit/549741fccf2515213ff4e597a3f6b062b21dae23))
+* bump the actions group with 5 updates ([30691a4](https://github.com/observecraft/observecraft/commit/30691a4bbfa4d49b221bacfcb6e37ad0189ac4ce))
+
 ## [0.31.2](https://github.com/observecraft/observecraft/compare/v0.31.1...v0.31.2) (2026-12-16)
 
 
