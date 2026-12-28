@@ -1,15 +1,17 @@
 //! Vulnerabilities as Vanta `vulnerable_component` and `package_vulnerability` resources, as Vanta reads Cloud
 //! Security's library and host/container vulnerabilities from Datadog: Cloud Security's hosts and container images
 //! (`cloud_security::infra_vulnerabilities`) and Code Security's libraries, per service and repository that has them
-//! (`code_security::library_vulnerabilities`). Only open ones (not muted or resolved), most severe first; a component
-//! is sent once, before the vulnerabilities that name it.
+//! (`code_security::library_vulnerabilities`). Only open ones (not muted or resolved) the connection's scope covers
+//! ([`super::scope`]: what runs, no development), most severe first; a component is sent once, before the
+//! vulnerabilities that name it.
 
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use crate::error::ApiError;
-use crate::routes::cloud_security::{self, InfraVulnerability};
+use super::scope::{self, VantaScope};
+use crate::routes::cloud_security::{self, InfraVulnerability, VulnScope};
 use crate::routes::code_security::{self, LibraryVulnerability};
 use crate::state::AppState;
 
@@ -77,8 +79,9 @@ fn component(unique_id: &str, url: &str, name: &str, description: String, target
     })
 }
 
-/// The components and vulnerabilities of open host, image and library vulnerabilities (`ui`: the public URL).
-pub fn evidence(infra: &[InfraVulnerability], libraries: &[LibraryVulnerability], ui: &str) -> Evidence {
+/// The components and vulnerabilities of open host, image (`infra`, already in scope) and library vulnerabilities
+/// (`ui`: the public URL).
+pub fn evidence(infra: &[InfraVulnerability], libraries: &[LibraryVulnerability], scope: &VantaScope, ui: &str) -> Evidence {
     let (infra_url, library_url) = (format!("{ui}/security/cloud/vulnerabilities"), format!("{ui}/code-security/vulnerabilities/libraries"));
     // Components by id in the order first met, with their latest sighting.
     let mut order: Vec<String> = Vec::new();
@@ -109,7 +112,7 @@ pub fn evidence(infra: &[InfraVulnerability], libraries: &[LibraryVulnerability]
     for v in libraries.iter().filter(|v| v.status == "open") {
         let severity = severity_score(&v.severity, v.score);
         let mut targets: Vec<(String, String, String, &str, i64)> = Vec::new();
-        for o in &v.occurrences {
+        for o in v.occurrences.iter().filter(|o| scope.occurrence(o)) {
             let (id, name, description, target) = if !o.service.is_empty() {
                 (format!("service:{}", o.service), o.service.clone(), format!("Service {} (env {})", o.service, o.env), "OTHER")
             } else if !o.repository.is_empty() {
@@ -132,10 +135,16 @@ pub fn evidence(infra: &[InfraVulnerability], libraries: &[LibraryVulnerability]
     Evidence { components: order.iter().filter_map(|id| components.remove(id)).collect(), vulnerabilities: vulnerabilities.into_iter().map(|(_, v)| v).collect() }
 }
 
-/// The org's vulnerabilities, read from Cloud Security and Code Security.
-pub async fn collect(st: &AppState, org: &str) -> Result<Evidence, ApiError> {
-    let (infra, libraries) = tokio::try_join!(cloud_security::infra_vulnerabilities(st, org), code_security::library_vulnerabilities(st, org))?;
-    Ok(evidence(&infra, &libraries, &st.config.public_url))
+/// The org's vulnerabilities in `scope`, read from Cloud Security and Code Security.
+pub async fn collect(st: &AppState, org: &str, scope: &VantaScope) -> Result<Evidence, ApiError> {
+    collect_of(st, org, scope, scope::resources(st, org, scope).await?.ids()).await
+}
+
+/// [`collect`] with the hosts and images in scope already read.
+pub async fn collect_of(st: &AppState, org: &str, scope: &VantaScope, resources: Vec<String>) -> Result<Evidence, ApiError> {
+    let in_scope = VulnScope { resources: Some(resources), ..Default::default() };
+    let (infra, libraries) = tokio::try_join!(cloud_security::infra_vulnerabilities_in(st, org, &in_scope), code_security::library_vulnerabilities(st, org))?;
+    Ok(evidence(&infra, &libraries, scope, &st.config.public_url))
 }
 
 #[cfg(test)]
@@ -174,7 +183,7 @@ mod tests {
     }
 
     fn occurrence(service: &str, repository: &str) -> Occurrence {
-        Occurrence { source: if service.is_empty() { "static".into() } else { "runtime".into() }, service: service.into(), env: "prod".into(), repository: repository.into(), file: "package-lock.json".into(), dev: false, first_seen: 1_790_000_000_000, last_seen: 1_795_100_000_000 }
+        Occurrence { source: if service.is_empty() { "static".into() } else { "runtime".into() }, service: service.into(), env: "prod".into(), repository: repository.into(), branch: "main".into(), file: "package-lock.json".into(), dev: false, resolved: false, first_seen: 1_790_000_000_000, last_seen: 1_795_100_000_000 }
     }
 
     fn library(status: &str, fixed: Option<&str>, occurrences: Vec<Occurrence>) -> LibraryVulnerability {
@@ -220,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_host_and_its_vulnerability() {
-        let e = evidence(&[infra("csm-vuln:GHSA-xxxx-yyyy-zzzz:h1:libexample", "high", Some(8.1), ("h1", "i-0a1b2c3d4e5f60001", "host"), "open")], &[], UI);
+        let e = evidence(&[infra("csm-vuln:GHSA-xxxx-yyyy-zzzz:h1:libexample", "high", Some(8.1), ("h1", "i-0a1b2c3d4e5f60001", "host"), "open")], &[], &VantaScope::default(), UI);
         assert_eq!(
             e.components,
             [json!({
@@ -258,7 +267,7 @@ mod tests {
         let muted = infra("csm-vuln:GHSA-xxxx-yyyy-zzzz:h2:libexample", "critical", None, ("h2", "i-0a1b2c3d4e5f60002", "host"), "muted");
         let lib = library("open", None, vec![occurrence("checkout-api", ""), occurrence("", "example-org/storefront")]);
         let resolved = library("resolved", Some("4.17.21"), vec![occurrence("billing", "")]);
-        let e = evidence(&[image, muted], &[lib, resolved], UI);
+        let e = evidence(&[image, muted], &[lib, resolved], &VantaScope::default(), UI);
         let components: Vec<(&str, &str)> = e.components.iter().map(|c| (c["uniqueId"].as_str().unwrap(), c["targetType"].as_str().unwrap())).collect();
         assert_eq!(components, [("container_image:img1", "CONTAINER_REPOSITORY_IMAGE"), ("service:checkout-api", "OTHER"), ("repository:example-org/storefront", "CODE_REPOSITORY")]);
         // One vulnerability per component that has it, most severe first; a library without a CVE keeps its advisory.
@@ -281,10 +290,23 @@ mod tests {
     }
 
     #[test]
+    fn a_library_is_sent_for_the_repositories_and_services_in_scope_only() {
+        let develop = Occurrence { branch: "develop".into(), ..occurrence("", "example-org/storefront") };
+        let staging = Occurrence { env: "staging".into(), ..occurrence("billing", "") };
+        let lib = library("open", None, vec![develop.clone(), staging.clone(), occurrence("checkout-api", ""), occurrence("", "example-org/shop")]);
+        let release = |r: &str| super::scope::VantaRepository { repository: r.into(), branch: "main".into() };
+        let scope = VantaScope { hosts: vec![], repositories: vec![release("example-org/storefront"), release("example-org/shop")] };
+        let e = evidence(&[], &[lib], &scope, UI);
+        assert_eq!(e.components.iter().map(|c| c["uniqueId"].as_str().unwrap()).collect::<Vec<_>>(), ["service:checkout-api", "repository:example-org/shop"]);
+        assert_eq!(e.vulnerabilities.len(), 2);
+        assert_eq!(evidence(&[], &[library("open", None, vec![develop, staging])], &scope, UI), Evidence::default(), "in none: not sent at all");
+    }
+
+    #[test]
     fn a_component_is_sent_once_however_many_vulnerabilities_it_has() {
         let a = infra("csm-vuln:A:h1:libexample", "high", None, ("h1", "i-0a1b2c3d4e5f60001", "host"), "open");
         let b = infra("csm-vuln:B:h1:libother", "low", None, ("h1", "i-0a1b2c3d4e5f60001", "host"), "open");
-        let e = evidence(&[b, a], &[], UI);
+        let e = evidence(&[b, a], &[], &VantaScope::default(), UI);
         assert_eq!(e.components.len(), 1);
         assert_eq!(e.vulnerabilities.iter().map(|v| v["uniqueId"].as_str().unwrap()).collect::<Vec<_>>(), ["csm-vuln:A:h1:libexample", "csm-vuln:B:h1:libother"]);
     }

@@ -112,7 +112,7 @@ fn field<'a>(v: &'a InfraVulnerability, key: &str) -> Vec<&'a str> {
 }
 
 /// Case-insensitive match of a whole value against a pattern with `*` wildcards.
-fn glob(pattern: &str, value: &str) -> bool {
+pub(crate) fn glob(pattern: &str, value: &str) -> bool {
     let (pattern, value) = (pattern.to_lowercase(), value.to_lowercase());
     let parts: Vec<&str> = pattern.split('*').collect();
     if parts.len() == 1 {

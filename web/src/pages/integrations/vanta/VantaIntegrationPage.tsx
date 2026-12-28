@@ -4,8 +4,8 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Check, ChevronRight, CircleCheck, RefreshCw } from 'lucide-react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { deleteVanta, saveVanta, syncVanta, testVanta, vantaStatus, type VantaInput } from '../../../api/vanta/client';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { deleteVanta, previewVanta, saveVanta, syncVanta, testVanta, vantaStatus, type VantaInput, type VantaScope } from '../../../api/vanta/client';
 import { ErrorState, Loading } from '../../../components/ui/AsyncState';
 import { timeAgo } from '../../../lib/format';
 import { useAccess } from '../../settings/queries';
@@ -59,7 +59,19 @@ interface Form {
   clientId: string;
   clientSecret: string;
   resourceIds: Record<string, string>;
+  /** One pattern per line. */
+  hosts: string;
+  /** The release branch of each repository sent ('': any); none: every repository. */
+  repositories: Record<string, string>;
 }
+
+const scopeOf = (f: Pick<Form, 'hosts' | 'repositories'>): VantaScope => ({
+  hosts: f.hosts
+    .split('\n')
+    .map((h) => h.trim())
+    .filter(Boolean),
+  repositories: Object.entries(f.repositories).map(([repository, branch]) => ({ repository, branch: branch.trim() })),
+});
 
 export function VantaIntegrationPage() {
   const [params, setParams] = useSearchParams();
@@ -109,7 +121,7 @@ function Configure() {
   const save = useMutation({ mutationFn: (input: VantaInput) => saveVanta(input), onSuccess: refresh });
   const remove = useMutation({ mutationFn: deleteVanta, onSuccess: refresh });
   const sync = useMutation({ mutationFn: syncVanta, onSuccess: refresh });
-  const [form, setForm] = useState<Form>({ region: 'us', clientId: '', clientSecret: '', resourceIds: {} });
+  const [form, setForm] = useState<Form>({ region: 'us', clientId: '', clientSecret: '', resourceIds: {}, hosts: '', repositories: {} });
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
   const s = status.data;
   const saved = s?.connection ?? null;
@@ -118,7 +130,14 @@ function Configure() {
   useEffect(() => {
     const at = s?.connection?.updatedAt ?? 0;
     if (s && at !== loadedAt) {
-      setForm({ region: s.connection?.region ?? 'us', clientId: s.connection?.clientId ?? '', clientSecret: '', resourceIds: { ...(s.connection?.resourceIds ?? {}) } });
+      setForm({
+        region: s.connection?.region ?? 'us',
+        clientId: s.connection?.clientId ?? '',
+        clientSecret: '',
+        resourceIds: { ...(s.connection?.resourceIds ?? {}) },
+        hosts: (s.connection?.scope.hosts ?? []).join('\n'),
+        repositories: Object.fromEntries((s.connection?.scope.repositories ?? []).map((r) => [r.repository ?? '', r.branch ?? ''])),
+      });
       setLoadedAt(at);
     }
   }, [s, loadedAt]);
@@ -134,6 +153,7 @@ function Configure() {
     clientId,
     clientSecret: form.clientSecret.trim() || null,
     resourceIds: Object.fromEntries(Object.entries(form.resourceIds).map(([t, id]) => [t, id.trim()])),
+    scope: scopeOf(form),
   };
   const secretOk = !!input.clientSecret || saved?.clientId === clientId;
   const anyType = Object.values(input.resourceIds ?? {}).some((id) => !!id);
@@ -181,7 +201,11 @@ function Configure() {
         ))}
       </Step>
 
-      <Step n={3} title="Connect the app" open onToggle={() => {}} done={ready}>
+      <Step n={3} title="Choose which vulnerabilities to send" open onToggle={() => {}} done={!!saved}>
+        <ScopeStep form={form} set={set} isAdmin={isAdmin} />
+      </Step>
+
+      <Step n={4} title="Connect the app" open onToggle={() => {}} done={ready}>
         <label className="rt-field">
           <span>Vanta region</span>
           <select value={form.region} onChange={(e) => set({ region: e.target.value })} disabled={!isAdmin}>
@@ -207,7 +231,7 @@ function Configure() {
         </label>
       </Step>
 
-      <Step n={4} title="Test and save" open onToggle={() => {}} done={!!saved}>
+      <Step n={5} title="Test and save" open onToggle={() => {}} done={!!saved}>
         {!isAdmin && <p className="muted">Only organization admins can change the Vanta connection.</p>}
         {test.data && (
           <div className={test.data.ok ? 'rt-note' : 'rt-warning'}>
@@ -246,7 +270,7 @@ function Configure() {
         </div>
       </Step>
 
-      <Step n={5} title="Check what Vanta received" open onToggle={() => {}} done={!!s.lastSyncAt}>
+      <Step n={6} title="Check what Vanta received" open onToggle={() => {}} done={!!s.lastSyncAt}>
         {!saved ? (
           <p className="muted">Once the connection is saved, ObserveCraft sends every configured type, then again every hour.</p>
         ) : (
@@ -303,6 +327,104 @@ function Configure() {
   );
 }
 
+/** Which hosts and repositories are sent, and what that amounts to before anything is. */
+function ScopeStep({ form, set, isAdmin }: { form: Form; set: (patch: Partial<Form>) => void; isAdmin: boolean }) {
+  const [scope, setScope] = useState<VantaScope>(() => scopeOf(form));
+  const current = scopeOf(form);
+  const key = JSON.stringify(current);
+  // Counted once typing pauses.
+  useEffect(() => {
+    const t = window.setTimeout(() => setScope(JSON.parse(key) as VantaScope), 600);
+    return () => window.clearTimeout(t);
+  }, [key]);
+  const preview = useQuery({
+    queryKey: [...statusKey, 'preview', scope],
+    queryFn: ({ signal }) => previewVanta(scope, signal),
+    enabled: isAdmin,
+    placeholderData: keepPreviousData,
+    staleTime: 60_000,
+  });
+  const p = preview.data;
+  const counting = preview.isFetching || JSON.stringify(scope) !== key;
+  const choose = (repository: string, on: boolean, branch: string) => {
+    const repositories = { ...form.repositories };
+    if (on) repositories[repository] = branch;
+    else delete repositories[repository];
+    set({ repositories });
+  };
+  const all = Object.keys(form.repositories).length === 0;
+  return (
+    <>
+      <p className="muted">
+        Only what runs is sent: hosts seen in the last 24 hours, the images their containers run (not old builds left on a node) and services in production. Development dependencies aren&apos;t sent.
+      </p>
+      <label className="rt-field">
+        <span>Production hosts</span>
+        <textarea rows={3} value={form.hosts} onChange={(e) => set({ hosts: e.target.value })} placeholder="*-my-production-cluster" disabled={!isAdmin} />
+        <span className="muted">One name per line, * matches anything; a Kubernetes node&apos;s name ends with its cluster&apos;s. Empty: every host, development included.</span>
+      </label>
+      {preview.isError && <p className="form-error">{(preview.error as Error).message}</p>}
+      {p && p.repositories.length > 0 && (
+        <table className="im-table">
+          <thead>
+            <tr>
+              <th>Repository</th>
+              <th>Release branch</th>
+              <th>Scanned</th>
+              <th>Vulnerabilities sent</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.repositories.map((r) => {
+              const branch = form.repositories[r.repository];
+              const missing = !!branch?.trim() && !r.branches.includes(branch.trim());
+              return (
+                <tr key={r.repository}>
+                  <td>
+                    <label>
+                      <input type="checkbox" checked={branch !== undefined} onChange={(e) => choose(r.repository, e.target.checked, r.branches[0] ?? '')} disabled={!isAdmin} /> {r.repository}
+                    </label>
+                  </td>
+                  <td>
+                    {branch !== undefined && (
+                      <div className="rt-field">
+                        <input
+                          value={branch}
+                          onChange={(e) => choose(r.repository, true, e.target.value)}
+                          placeholder="Any branch"
+                          aria-label={`Release branch of ${r.repository}`}
+                          disabled={!isAdmin}
+                        />
+                      </div>
+                    )}
+                  </td>
+                  <td>{missing ? <span className="form-error">{r.branches.join(', ') || 'No branch'} only: nothing is sent</span> : r.branches.join(', ')}</td>
+                  <td>{r.vulnerabilities.toLocaleString()}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {all && <p className="muted">No repository chosen: all of them are sent.</p>}
+      {p ? (
+        <div className={p.vulnerabilities > p.limit || p.hosts === 0 ? 'rt-warning' : 'rt-note'} aria-live="polite">
+          {p.vulnerabilities > p.limit || p.hosts === 0 ? <AlertTriangle size={16} /> : <CircleCheck size={16} />}
+          <div>
+            {counting ? 'Counting… ' : ''}
+            <b>{p.vulnerabilities.toLocaleString()} vulnerabilities</b> would be sent ({p.critical.toLocaleString()} critical, {p.high.toLocaleString()} high), from {p.hosts} of {p.hostsTotal} hosts
+            and {p.images} of {p.imagesTotal} images.
+            {p.vulnerabilities > p.limit && ` Vanta takes ${p.limit.toLocaleString()}: the least severe are left out.`}
+            {p.hosts === 0 && ' No live host matches.'}
+          </div>
+        </div>
+      ) : (
+        preview.isFetching && <Loading />
+      )}
+    </>
+  );
+}
+
 function DataSent() {
   return (
     <div className="ci-setup">
@@ -329,7 +451,8 @@ function DataSent() {
       <p className="muted">
         Open vulnerabilities of hosts and container images (Cloud Security) and of libraries, per service and repository (Code Security), as <code>PackageVulnerability</code> resources of their{' '}
         <code>VulnerableComponent</code> (sent first): package and version, severity on Vanta&apos;s 0–10 scale (the CVSS score, else the severity&apos;s lower bound), CVE, whether a fix exists and
-        the version to upgrade to. Muted and resolved ones aren&apos;t sent, so Vanta closes them.
+        the version to upgrade to. Muted and resolved ones aren&apos;t sent, so Vanta closes them. Only what the Configuration tab&apos;s scope covers is sent: hosts seen in the last 24 hours and the
+        images they run, services in production, and the chosen repositories&apos; release branches without development dependencies.
       </p>
       <h3>Security findings</h3>
       <p className="muted">

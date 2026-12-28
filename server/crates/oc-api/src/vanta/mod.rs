@@ -5,6 +5,7 @@
 pub mod api;
 pub mod custom;
 pub mod findings;
+pub mod scope;
 pub mod sync;
 pub mod users;
 pub mod vulnerabilities;

@@ -347,6 +347,7 @@ const REMATCH_HOURS: i32 = 24;
 /// SBOMs) that have advisories and weren't matched since their advisories changed, compared with those advisories'
 /// ranges ([`model::match_versions`]) into `cs_version_matches`. Returns how many versions were due (0: none left).
 pub(crate) async fn match_due_versions(pg: &sqlx::PgPool) -> Result<usize, sqlx::Error> {
+    let cutoff: String = sqlx::query_scalar("SELECT (now() - make_interval(hours => $1))::text").bind(REMATCH_HOURS).fetch_one(pg).await?;
     let due: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT u.ecosystem, u.name, u.version FROM (SELECT ecosystem, name, version FROM csm_packages UNION SELECT ecosystem, name, version FROM cs_libraries) u \
          WHERE EXISTS (SELECT 1 FROM cs_advisory_packages p WHERE p.ecosystem = u.ecosystem AND p.package = u.name) \
@@ -358,6 +359,15 @@ pub(crate) async fn match_due_versions(pg: &sqlx::PgPool) -> Result<usize, sqlx:
     .fetch_all(pg)
     .await?;
     if due.is_empty() {
+        // Matched before the cutoff and still not due: no org uses them any more (or nothing is known of the package).
+        // Kept, they would call for a pass every 30 seconds ([`MatchInputs::rematch_due`]); used again, they are new.
+        sqlx::query(
+            "WITH gone AS (DELETE FROM cs_matched_versions WHERE matched_at <= $1::timestamptz RETURNING ecosystem, package, version) \
+             DELETE FROM cs_version_matches m USING gone g WHERE m.ecosystem = g.ecosystem AND m.package = g.package AND m.version = g.version",
+        )
+        .bind(&cutoff)
+        .execute(pg)
+        .await?;
         return Ok(0);
     }
     let pkgs: HashSet<(&str, &str)> = due.iter().map(|(e, n, _)| (e.as_str(), n.as_str())).collect();
@@ -641,9 +651,13 @@ pub struct Occurrence {
     pub service: String,
     pub env: String,
     pub repository: String,
+    /// The branch scanned (static, gitlab).
+    pub branch: String,
     pub file: String,
     /// A development dependency of the repository (tests, build tools).
     pub dev: bool,
+    /// GitLab no longer finds it in this repository (another may still have it).
+    pub resolved: bool,
     pub first_seen: i64,
     pub last_seen: i64,
 }
@@ -688,6 +702,7 @@ pub struct LibraryVulnerability {
 pub(crate) struct DependencyFinding {
     pub source: String,
     pub repository: String,
+    pub branch: String,
     pub ecosystem: String,
     pub package: String,
     pub version: String,
@@ -744,7 +759,7 @@ pub(crate) fn merge_dependency_findings(list: &mut BTreeMap<String, LibraryVulne
             v.package == r.package && v.version == r.version && (r.ecosystem.is_empty() || v.ecosystem == r.ecosystem) && (ids.contains(&v.advisory_id.as_str()) || v.aliases.iter().any(|a| ids.contains(&a.as_str())))
         });
         let theirs = upstream_status(r.resolved, &r.upstream_state);
-        let occurrence = Occurrence { source: r.source.clone(), service: String::new(), env: String::new(), repository: r.repository.clone(), file: r.file.clone(), dev: false, first_seen: r.first_seen, last_seen: r.last_seen };
+        let occurrence = Occurrence { source: r.source.clone(), service: String::new(), env: String::new(), repository: r.repository.clone(), branch: r.branch.clone(), file: r.file.clone(), dev: false, resolved: r.resolved, first_seen: r.first_seen, last_seen: r.last_seen };
         let v = match found {
             Some(v) => {
                 let triaged = triage.contains_key(&format!("vuln:{}:{}:{}", v.advisory_id, v.ecosystem, v.package));
@@ -761,7 +776,7 @@ pub(crate) fn merge_dependency_findings(list: &mut BTreeMap<String, LibraryVulne
                     status: triaged.cloned().unwrap_or_else(|| theirs.into()),
                     status_reason: if triaged.is_none() && theirs == "muted" { r.upstream_reason.clone() } else { String::new() },
                     key,
-                    cve: ids.iter().find(|a| a.starts_with("CVE-")).map(|s| s.to_string()),
+                    cve: model::cve_of(&r.advisory_id, &r.aliases),
                     aliases: r.aliases.iter().filter(|a| **a != r.advisory_id).cloned().collect(),
                     title: if r.title.is_empty() { r.advisory_id.clone() } else { r.title.clone() },
                     severity: r.severity.clone(),
@@ -811,6 +826,7 @@ struct MatchRow {
     service: String,
     env: String,
     repository: String,
+    branch: String,
     language: String,
     file: String,
     direct: Option<bool>,
@@ -826,7 +842,7 @@ struct MatchRow {
     cwes: Vec<String>,
 }
 
-fn is_production(env: &str) -> bool {
+pub(crate) fn is_production(env: &str) -> bool {
     matches!(env.to_lowercase().as_str(), "prod" | "production" | "prd" | "live")
 }
 
@@ -834,7 +850,7 @@ fn is_production(env: &str) -> bool {
 /// ([`match_due_versions`]) found them.
 pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<Vec<LibraryVulnerability>, ApiError> {
     let rows: Vec<MatchRow> = sqlx::query_as(
-        "SELECT l.source, l.ecosystem, l.name, l.version, l.service, l.env, l.repository, l.language, l.file, l.direct, l.dev, \
+        "SELECT l.source, l.ecosystem, l.name, l.version, l.service, l.env, l.repository, l.branch, l.language, l.file, l.direct, l.dev, \
          (EXTRACT(EPOCH FROM l.first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM l.last_seen) * 1000)::bigint AS last_seen, \
          m.advisory_id, m.fixed, a.aliases, a.summary, a.severity, a.score, a.cwes \
          FROM cs_libraries l JOIN cs_version_matches m ON m.ecosystem = l.ecosystem AND m.package = l.name AND m.version = l.version \
@@ -850,7 +866,7 @@ pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<
         let v = out.entry(key.clone()).or_insert_with(|| LibraryVulnerability {
             status: triage.get(&format!("vuln:{}:{}:{}", r.advisory_id, r.ecosystem, r.name)).cloned().unwrap_or_else(|| "open".into()),
             key,
-            cve: r.aliases.iter().find(|a| a.starts_with("CVE-")).cloned(),
+            cve: model::cve_of(&r.advisory_id, &r.aliases),
             aliases: r.aliases.clone(),
             title: if r.summary.is_empty() { r.advisory_id.clone() } else { r.summary.clone() },
             severity: r.severity.clone(),
@@ -893,10 +909,10 @@ pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<
         if !v.sources.contains(&source) {
             v.sources.push(source);
         }
-        v.occurrences.push(Occurrence { source: r.source, service: r.service, env: r.env, repository: r.repository, file: r.file, dev: r.dev, first_seen: r.first_seen, last_seen: r.last_seen });
+        v.occurrences.push(Occurrence { source: r.source, service: r.service, env: r.env, repository: r.repository, branch: r.branch, file: r.file, dev: r.dev, resolved: false, first_seen: r.first_seen, last_seen: r.last_seen });
     }
     let found: Vec<DependencyFinding> = sqlx::query_as(
-        "SELECT source, repository, ecosystem, package, version, file, advisory_id, aliases, title, severity, cwes, fixed, url, upstream_state, upstream_reason, \
+        "SELECT source, repository, branch, ecosystem, package, version, file, advisory_id, aliases, title, severity, cwes, fixed, url, upstream_state, upstream_reason, \
          (EXTRACT(EPOCH FROM first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM last_seen) * 1000)::bigint AS last_seen, resolved_at IS NOT NULL AS resolved \
          FROM cs_dependency_findings WHERE org_id = $1",
     )
@@ -1011,7 +1027,7 @@ pub async fn list_advisories(State(st): State<AppState>, OrgId(org): OrgId, Json
         .into_iter()
         .map(|(id, aliases, summary, severity, score, published, packages, ecosystems)| AdvisorySummary {
             impacted: impacted.contains(&id),
-            cve: aliases.iter().find(|a| a.starts_with("CVE-")).cloned(),
+            cve: model::cve_of(&id, &aliases),
             id,
             aliases,
             summary,
@@ -1314,7 +1330,7 @@ pub struct IastRequest {
     pub filter: CsFilter,
 }
 
-#[derive(clickhouse::Row, Deserialize)]
+#[derive(clickhouse::Row, Serialize, Deserialize)]
 struct IastRow {
     service: String,
     env: String,
@@ -1324,25 +1340,38 @@ struct IastRow {
     trace_id: String,
 }
 
-/// The spans with IAST findings. By key presence: the attribute key index skips the granules without one.
-const IAST_SPANS: &str = "mapContains(SpanAttributes, '_dd.iast.json')";
+/// The spans with IAST findings. The attribute key index skips granules, but its false positives repeat (granules with
+/// the same keys) and can let through half of a week's: PREWHERE reads the keys alone first, and every attribute's value
+/// only of the granules left (3 s instead of 45 s on 30 million spans without findings).
+const IAST_SPANS: &str = "PREWHERE has(SpanAttributes.keys, '_dd.iast.json') WHERE mapContains(SpanAttributes, '_dd.iast.json')";
 
-async fn iast_vulnerabilities(st: &AppState, org: &str, range: TimeRange) -> Result<Vec<RuntimeCodeVulnerability>, ApiError> {
-    let rows: Vec<IastRow> = st
+/// Shared cache namespace of the default week's IAST spans, read by the summary, services, setup and overview pages.
+const IAST: &str = "code_security_iast";
+const IAST_TTL: Duration = Duration::from_secs(300);
+
+async fn iast_rows(st: &AppState, org: &str, range: TimeRange) -> Result<Vec<IastRow>, ApiError> {
+    Ok(st
         .ch(org)
         .query(&format!(
             "SELECT toString(ServiceName) AS service, ResourceAttributes['deployment.environment'] AS env, toString(SpanName) AS resource, \
-             SpanAttributes['_dd.iast.json'] AS json, toUnixTimestamp64Milli(Timestamp) AS ts, TraceId AS trace_id FROM otel.otel_traces \
-             WHERE OrgId = {{oc_org:String}} AND Timestamp >= fromUnixTimestamp64Milli(?) AND Timestamp <= fromUnixTimestamp64Milli(?) \
-             AND {IAST_SPANS} ORDER BY Timestamp DESC LIMIT 5000"
+             SpanAttributes['_dd.iast.json'] AS json, toUnixTimestamp64Milli(Timestamp) AS ts, TraceId AS trace_id FROM otel.otel_traces {IAST_SPANS} \
+             AND OrgId = {{oc_org:String}} AND Timestamp >= fromUnixTimestamp64Milli(?) AND Timestamp <= fromUnixTimestamp64Milli(?) ORDER BY Timestamp DESC LIMIT 5000"
         ))
         .bind(range.from)
         .bind(range.to)
         .fetch_all()
-        .await?;
+        .await?)
+}
+
+/// The vulnerabilities of `range`, else of the last week (cached [`IAST_TTL`]; triage is always current).
+async fn iast_vulnerabilities(st: &AppState, org: &str, range: Option<TimeRange>) -> Result<Vec<RuntimeCodeVulnerability>, ApiError> {
+    let rows = match range {
+        Some(range) => std::sync::Arc::new(iast_rows(st, org, range).await?),
+        None => st.cache.get_or_load(IAST, org, "", IAST_TTL, || iast_rows(st, org, default_range(None))).await?,
+    };
     let triage = triage_map(st, org).await?;
     let mut by: BTreeMap<String, RuntimeCodeVulnerability> = BTreeMap::new();
-    for r in rows {
+    for r in rows.iter() {
         for v in model::parse_iast(&r.json) {
             let key = if v.hash.is_empty() { format!("{}:{}:{}", v.kind, v.path, v.line) } else { v.hash.clone() };
             let e = by.entry(key.clone()).or_insert_with(|| RuntimeCodeVulnerability {
@@ -1386,10 +1415,11 @@ pub struct RuntimeCodeVulnerabilityPage {
 
 #[utoipa::path(post, path = "/api/v1/code-security/runtime-code-vulnerabilities", request_body = IastRequest, responses((status = 200, body = RuntimeCodeVulnerabilityPage)), tag = "code-security")]
 pub async fn list_iast(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json<IastRequest>) -> ApiResult<RuntimeCodeVulnerabilityPage> {
-    let range = default_range(req.range);
-    range.validate()?;
+    if let Some(range) = &req.range {
+        range.validate()?;
+    }
     let c = &req.filter;
-    let rows: Vec<RuntimeCodeVulnerability> = iast_vulnerabilities(&st, &org, range)
+    let rows: Vec<RuntimeCodeVulnerability> = iast_vulnerabilities(&st, &org, req.range)
         .await?
         .into_iter()
         .filter(|v| {
@@ -1487,7 +1517,7 @@ fn group(list: impl Iterator<Item = (String, String)>) -> Vec<GroupCount> {
 pub async fn summary(State(st): State<AppState>, OrgId(org): OrgId) -> ApiResult<CodeSecuritySummary> {
     let libs: Vec<LibraryVulnerability> = library_vulnerabilities(&st, &org).await?.into_iter().filter(|v| v.status == "open").collect();
     let findings: Vec<StaticFinding> = static_findings(&st, &org, None, false).await?;
-    let iast = iast_vulnerabilities(&st, &org, default_range(None)).await.unwrap_or_default();
+    let iast = iast_vulnerabilities(&st, &org, None).await.unwrap_or_default();
     let mut s = CodeSecuritySummary {
         libraries: SeverityCounts::default(),
         code: SeverityCounts::default(),
@@ -1556,7 +1586,7 @@ pub async fn summary(State(st): State<AppState>, OrgId(org): OrgId) -> ApiResult
         .into_iter()
         .map(|(id, aliases, summary, severity, score, published, packages, ecosystems)| AdvisorySummary {
             impacted: impacted.contains(id.as_str()),
-            cve: aliases.iter().find(|a| a.starts_with("CVE-")).cloned(),
+            cve: model::cve_of(&id, &aliases),
             id,
             aliases,
             summary,
@@ -1745,7 +1775,7 @@ pub async fn inventory_services(State(st): State<AppState>, OrgId(org): OrgId) -
     .fetch_all(&st.postgres)
     .await?;
     let vulns = library_vulnerabilities(&st, &org).await?;
-    let iast = iast_vulnerabilities(&st, &org, default_range(None)).await.unwrap_or_default();
+    let iast = iast_vulnerabilities(&st, &org, None).await.unwrap_or_default();
     Ok(Json(
         rows.into_iter()
             .map(|(service, language, envs, libraries, last_seen)| {
@@ -1922,7 +1952,7 @@ pub async fn setup(State(st): State<AppState>, OrgId(org): OrgId) -> ApiResult<C
     .await?;
     let (advisories, last): (i64, Option<i64>) =
         sqlx::query_as("SELECT (SELECT count(*) FROM cs_advisories), (SELECT (EXTRACT(EPOCH FROM max(checked_at)) * 1000)::bigint FROM cs_osv_packages)").fetch_one(&st.postgres).await?;
-    let iast = iast_vulnerabilities(&st, &org, default_range(None)).await.unwrap_or_default();
+    let iast = iast_vulnerabilities(&st, &org, None).await.unwrap_or_default();
     let iast_services: HashSet<&String> = iast.iter().flat_map(|v| v.services.iter()).collect();
     Ok(Json(CodeSecuritySetup {
         runtime_services: runtime as usize,
@@ -2074,7 +2104,43 @@ mod tests {
 
     #[test]
     fn iast_spans_are_found_through_the_attribute_key_index() {
-        assert!(IAST_SPANS.contains("mapContains(SpanAttributes, '_dd.iast.json')"));
+        assert!(IAST_SPANS.contains("WHERE mapContains(SpanAttributes, '_dd.iast.json')"));
+        // The index lets through granules without the key (its false positives repeat: many granules have the same keys),
+        // so the keys alone are read first, not every attribute's value.
+        assert!(IAST_SPANS.starts_with("PREWHERE has(SpanAttributes.keys, '_dd.iast.json')"));
+    }
+
+    /// The spans' vulnerabilities are read, and the default week only once for the pages that show it. Live.
+    #[tokio::test]
+    async fn iast_vulnerabilities_are_read_from_spans_and_cached() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "iast").await;
+        let insert = |span: &'static str, hash: u32| {
+            let json = serde_json::json!({"sources": [], "vulnerabilities": [{"type": "SQL_INJECTION", "hash": hash, "evidence": {"value": "SELECT 1"}, "location": {"path": "orders.js", "line": 7}}]}).to_string();
+            let sql = "INSERT INTO otel.otel_traces (Timestamp, TraceId, SpanId, SpanName, ServiceName, ResourceAttributes, SpanAttributes) \
+                       SELECT now64(9) - INTERVAL 1 MINUTE, ?, ?, 'POST /orders', 'order-service', map('oc.org_id', ?, 'deployment.environment', 'prod'), map('_dd.iast.json', ?)";
+            st.clickhouse.query(sql).bind(format!("{org}-{span}")).bind(span).bind(&org).bind(json).execute()
+        };
+        insert("a", 1001).await.unwrap();
+        let read = iast_vulnerabilities(st, &org, None).await.unwrap();
+        assert_eq!(read.iter().map(|v| (v.services.clone(), v.count)).collect::<Vec<_>>(), [(vec!["order-service".to_string()], 1)]);
+        insert("b", 1002).await.unwrap();
+        assert_eq!(iast_vulnerabilities(st, &org, None).await.unwrap().len(), 1, "cached");
+        let now = now_ms();
+        assert_eq!(iast_vulnerabilities(st, &org, Some(TimeRange { from: now - DAY_MS, to: now })).await.unwrap().len(), 2, "a chosen range is read");
+    }
+
+    /// A version nobody uses any more isn't due again every day forever: its match is dropped, so the pass goes quiet.
+    #[tokio::test]
+    async fn matches_of_versions_no_longer_used_are_dropped() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let pg = &states[0].postgres;
+        let version = crate::test_support::org("9.9");
+        sqlx::query("INSERT INTO cs_matched_versions (ecosystem, package, version, matched_at) VALUES ('npm', 'example-gone', $1, now() - interval '30 days')").bind(&version).execute(pg).await.unwrap();
+        while match_due_versions(pg).await.unwrap() > 0 {}
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM cs_matched_versions WHERE version = $1").bind(&version).fetch_one(pg).await.unwrap();
+        assert_eq!(left, 0);
     }
 
     /// The matching pass skips its scan of every package while no package came or went, no match was dropped

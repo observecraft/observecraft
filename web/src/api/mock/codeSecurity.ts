@@ -261,7 +261,18 @@ function allLibraryVulns(): LibraryVulnerability[] {
       const source = l.source === 'static' ? 'upload' : l.source;
       if (!v.sources.includes(source)) v.sources.push(source);
       if (l.source === 'gitlab') v.url ||= gitlabUrl(7004);
-      v.occurrences.push({ source: l.source, service: l.service, env: l.env, repository: l.repository, file: l.file, dev: false, firstSeen: v.firstSeen, lastSeen: v.lastSeen });
+      v.occurrences.push({
+        source: l.source,
+        service: l.service,
+        env: l.env,
+        repository: l.repository,
+        branch: l.source === 'runtime' ? '' : 'main',
+        file: l.file,
+        dev: false,
+        resolved: false,
+        firstSeen: v.firstSeen,
+        lastSeen: v.lastSeen,
+      });
     }
   return [...out.values()].sort((a, b) => RANK[b.severity] - RANK[a.severity] || (b.score ?? 0) - (a.score ?? 0));
 }

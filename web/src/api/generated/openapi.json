@@ -12827,6 +12827,45 @@
         }
       }
     },
+    "/api/v1/integrations/vanta/preview": {
+      "post": {
+        "tags": [
+          "integrations"
+        ],
+        "summary": "What a scope would send, without sending or saving anything (admins).",
+        "operationId": "vanta_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VantaScope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VantaPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/integrations/vanta/sync": {
       "post": {
         "tags": [
@@ -62488,12 +62527,18 @@
           "service",
           "env",
           "repository",
+          "branch",
           "file",
           "dev",
+          "resolved",
           "firstSeen",
           "lastSeen"
         ],
         "properties": {
+          "branch": {
+            "type": "string",
+            "description": "The branch scanned (static, gitlab)."
+          },
           "dev": {
             "type": "boolean",
             "description": "A development dependency of the repository (tests, build tools)."
@@ -62514,6 +62559,10 @@
           },
           "repository": {
             "type": "string"
+          },
+          "resolved": {
+            "type": "boolean",
+            "description": "GitLab no longer finds it in this repository (another may still have it)."
           },
           "service": {
             "type": "string"
@@ -81688,6 +81737,7 @@
           "region",
           "clientId",
           "resourceIds",
+          "scope",
           "updatedAt"
         ],
         "properties": {
@@ -81705,6 +81755,9 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "scope": {
+            "$ref": "#/components/schemas/VantaScope"
           },
           "updatedAt": {
             "type": "integer",
@@ -81745,6 +81798,145 @@
             "propertyNames": {
               "type": "string"
             }
+          },
+          "scope": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/VantaScope",
+                "description": "Which vulnerabilities are sent; leave it out to keep the saved scope."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        }
+      },
+      "VantaPreview": {
+        "type": "object",
+        "description": "What a scope would send, before saving it.",
+        "required": [
+          "hosts",
+          "hostsTotal",
+          "images",
+          "imagesTotal",
+          "components",
+          "vulnerabilities",
+          "critical",
+          "high",
+          "limit",
+          "repositories"
+        ],
+        "properties": {
+          "components": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "critical": {
+            "type": "integer",
+            "description": "Of them, by Vanta's severity: 9 and over, 7 and over.",
+            "minimum": 0
+          },
+          "high": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hosts": {
+            "type": "integer",
+            "description": "Live hosts in scope, of all those seen in the last week.",
+            "minimum": 0
+          },
+          "hostsTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "images": {
+            "type": "integer",
+            "description": "Images a host in scope runs, of all those seen in the last week.",
+            "minimum": 0
+          },
+          "imagesTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "description": "How many Vanta takes per type: the most severe are sent.",
+            "minimum": 0
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VantaRepositoryPreview"
+            },
+            "description": "Every repository with libraries, and those the scope names that have none."
+          },
+          "vulnerabilities": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "VantaRepository": {
+        "type": "object",
+        "properties": {
+          "branch": {
+            "type": "string",
+            "description": "Its release branch: results of another branch aren't sent. Empty: whichever branch was scanned.",
+            "default": ""
+          },
+          "repository": {
+            "type": "string",
+            "default": ""
+          }
+        }
+      },
+      "VantaRepositoryPreview": {
+        "type": "object",
+        "description": "A repository with libraries, as a scope would send it.",
+        "required": [
+          "repository",
+          "branches",
+          "vulnerabilities"
+        ],
+        "properties": {
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The branches scanned: a release branch not among them sends nothing."
+          },
+          "repository": {
+            "type": "string"
+          },
+          "vulnerabilities": {
+            "type": "integer",
+            "description": "The vulnerabilities sent for it.",
+            "minimum": 0
+          }
+        }
+      },
+      "VantaScope": {
+        "type": "object",
+        "description": "Which vulnerabilities are sent.",
+        "properties": {
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Host names (`*` wildcards) whose vulnerabilities and running images are sent; none: every host. The Datadog Agent\nends a Kubernetes node's name with its cluster's (`*-shop-prod`).",
+            "default": []
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VantaRepository"
+            },
+            "description": "The repositories whose libraries are sent; none: every repository.",
+            "default": []
           }
         }
       },

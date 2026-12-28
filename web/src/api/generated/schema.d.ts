@@ -5056,6 +5056,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/integrations/vanta/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** What a scope would send, without sending or saving anything (admins). */
+        post: operations["vanta_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/integrations/vanta/sync": {
         parameters: {
             query?: never;
@@ -20685,6 +20702,8 @@ export interface components {
             target: string;
         };
         Occurrence: {
+            /** @description The branch scanned (static, gitlab). */
+            branch: string;
             /** @description A development dependency of the repository (tests, build tools). */
             dev: boolean;
             env: string;
@@ -20694,6 +20713,8 @@ export interface components {
             /** Format: int64 */
             lastSeen: number;
             repository: string;
+            /** @description GitLab no longer finds it in this repository (another may still have it). */
+            resolved: boolean;
             service: string;
             /** @description runtime (a service loads it) | static (a repository declares it, uploaded) | gitlab (GitLab's dependency scanning) */
             source: string;
@@ -26797,6 +26818,7 @@ export interface components {
             resourceIds: {
                 [key: string]: string;
             };
+            scope: components["schemas"]["VantaScope"];
             /**
              * Format: int64
              * @description Epoch ms.
@@ -26828,6 +26850,57 @@ export interface components {
             resourceIds: {
                 [key: string]: string;
             };
+            /** @default null */
+            scope: components["schemas"]["VantaScope"] | null;
+        };
+        /** @description What a scope would send, before saving it. */
+        VantaPreview: {
+            components: number;
+            /** @description Of them, by Vanta's severity: 9 and over, 7 and over. */
+            critical: number;
+            high: number;
+            /** @description Live hosts in scope, of all those seen in the last week. */
+            hosts: number;
+            hostsTotal: number;
+            /** @description Images a host in scope runs, of all those seen in the last week. */
+            images: number;
+            imagesTotal: number;
+            /** @description How many Vanta takes per type: the most severe are sent. */
+            limit: number;
+            /** @description Every repository with libraries, and those the scope names that have none. */
+            repositories: components["schemas"]["VantaRepositoryPreview"][];
+            vulnerabilities: number;
+        };
+        VantaRepository: {
+            /**
+             * @description Its release branch: results of another branch aren't sent. Empty: whichever branch was scanned.
+             * @default
+             */
+            branch: string;
+            /** @default  */
+            repository: string;
+        };
+        /** @description A repository with libraries, as a scope would send it. */
+        VantaRepositoryPreview: {
+            /** @description The branches scanned: a release branch not among them sends nothing. */
+            branches: string[];
+            repository: string;
+            /** @description The vulnerabilities sent for it. */
+            vulnerabilities: number;
+        };
+        /** @description Which vulnerabilities are sent. */
+        VantaScope: {
+            /**
+             * @description Host names (`*` wildcards) whose vulnerabilities and running images are sent; none: every host. The Datadog Agent
+             *     ends a Kubernetes node's name with its cluster's (`*-shop-prod`).
+             * @default []
+             */
+            hosts: string[];
+            /**
+             * @description The repositories whose libraries are sent; none: every repository.
+             * @default []
+             */
+            repositories: components["schemas"]["VantaRepository"][];
         };
         VantaStatus: {
             connection?: components["schemas"]["VantaConnection"] | null;
@@ -37722,6 +37795,37 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    vanta_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VantaScope"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VantaPreview"];
+                };
+            };
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -22,7 +22,8 @@ so the install doesn't have to be reachable from the internet.
    resource's `resourceId`. The three custom resources are created with the schemas below (also on the page, with a
    copy button). Vulnerabilities need the vulnerable components too.
 3. In ObserveCraft, **Integrations → Vanta** (an organization admin): the region (Vanta or Vanta Gov), the client id,
-   the client secret and the `resourceId`s. **Test credentials**, then **Save and start syncing**.
+   the client secret, the `resourceId`s and [which vulnerabilities to send](#which-vulnerabilities-are-sent) (the page
+   counts them before anything is sent). **Test credentials**, then **Save and start syncing**.
 
 The client secret is stored encrypted and never shown again; keeping the same client id keeps it. A type without a
 `resourceId` isn't sent.
@@ -53,7 +54,7 @@ The client secret is stored encrypted and never shown again; keeping the same cl
 
 ## Vulnerabilities (`vulnerable_component`, `package_vulnerability`)
 
-Open vulnerabilities only (muted and resolved ones aren't sent, so Vanta closes them):
+Open vulnerabilities only (muted and resolved ones aren't sent, so Vanta closes them), of what the scope covers:
 
 - **Components**: hosts (`HOST`) and container images (`CONTAINER_REPOSITORY_IMAGE`) from Cloud Security; services
   (`OTHER`) and repositories (`CODE_REPOSITORY`) that use a vulnerable library, from Code Security. Each is sent once,
@@ -61,6 +62,27 @@ Open vulnerabilities only (muted and resolved ones aren't sent, so Vanta closes 
 - **Vulnerabilities**: one per component that has it: the package and version, Vanta's severity (the CVSS score when the
   advisory has one, else the lower bound of its severity: critical 9, high 7, medium 4, low 0.1), the CVE when there is
   one (else the advisory id names it), the advisory's title, whether a fixed version exists and the version to upgrade to.
+
+### Which vulnerabilities are sent
+
+Only what runs, whatever the scope:
+
+- **Hosts** seen in the last 24 hours, so CI runners and replaced nodes leave Vanta within a day.
+- **Images** a container of such a host runs. An image only left in a node's cache (an old build) isn't sent; one that
+  runs on any host in scope is, even if other hosts only cache it.
+- **Services** in a production environment (`prod`, `production`, `prd`, `live`), or that report none.
+- No **development dependencies**, and nothing GitLab no longer finds in the repository.
+
+The scope, saved with the connection (`scope` of `PUT /api/v1/integrations/vanta`; `POST …/vanta/preview` counts one),
+narrows it further:
+
+- `hosts`: host names, `*` matching anything. The Datadog Agent ends a Kubernetes node's name with its cluster's, so
+  `*-shop-prod` is the cluster `shop-prod`. **None means every host, development included.**
+- `repositories`: the repositories to send, each with its release `branch`. Results of another branch aren't sent, so a
+  branch that isn't scanned sends nothing (the page says so): GitLab's import only covers a project's default branch.
+  None means every repository.
+
+The scope doesn't apply to security findings, monitors or the other types.
 
 ## Security findings (`security_task`)
 

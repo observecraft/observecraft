@@ -19,9 +19,13 @@ use crate::cloud::jobs::{self, CrawlIssue};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, OrgId};
 use crate::vanta::api::{Rest, VantaApi, API_URLS};
-use crate::vanta::sync::{base_type, Connection, PROVIDER, SCOPE, TYPES};
+use crate::vanta::scope::{self, VantaRepository, VantaScope};
+use crate::vanta::sync::{base_type, Connection, MAX_RESOURCES, PROVIDER, SCOPE, TYPES};
+use crate::vanta::vulnerabilities;
 
 const MAX_FIELD_CHARS: usize = 512;
+/// Host patterns and repositories a scope may name.
+const MAX_SCOPE_ENTRIES: usize = 200;
 
 /// What an admin enters.
 #[derive(Deserialize, ToSchema, Clone, Debug, Default)]
@@ -36,6 +40,8 @@ pub struct VantaInput {
     /// The Developer Console's `resourceId` of each resource type to send (`user_account`, …); a type left out or
     /// empty isn't sent.
     pub resource_ids: HashMap<String, String>,
+    /// Which vulnerabilities are sent; leave it out to keep the saved scope.
+    pub scope: Option<VantaScope>,
 }
 
 /// The connection as saved; the secret is never answered.
@@ -45,6 +51,7 @@ pub struct VantaConnection {
     pub region: String,
     pub client_id: String,
     pub resource_ids: HashMap<String, String>,
+    pub scope: VantaScope,
     /// Epoch ms.
     pub updated_at: i64,
 }
@@ -87,6 +94,69 @@ pub struct VantaStatus {
 pub struct VantaTest {
     pub ok: bool,
     pub message: String,
+}
+
+/// A repository with libraries, as a scope would send it.
+#[derive(Serialize, ToSchema, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VantaRepositoryPreview {
+    pub repository: String,
+    /// The branches scanned: a release branch not among them sends nothing.
+    pub branches: Vec<String>,
+    /// The vulnerabilities sent for it.
+    pub vulnerabilities: usize,
+}
+
+/// What a scope would send, before saving it.
+#[derive(Serialize, ToSchema, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VantaPreview {
+    /// Live hosts in scope, of all those seen in the last week.
+    pub hosts: usize,
+    pub hosts_total: usize,
+    /// Images a host in scope runs, of all those seen in the last week.
+    pub images: usize,
+    pub images_total: usize,
+    pub components: usize,
+    pub vulnerabilities: usize,
+    /// Of them, by Vanta's severity: 9 and over, 7 and over.
+    pub critical: usize,
+    pub high: usize,
+    /// How many Vanta takes per type: the most severe are sent.
+    pub limit: usize,
+    /// Every repository with libraries, and those the scope names that have none.
+    pub repositories: Vec<VantaRepositoryPreview>,
+}
+
+/// The scope, checked and trimmed: empty entries dropped, one entry per repository.
+pub fn validate_scope(scope: &VantaScope) -> Result<VantaScope, String> {
+    let bad = |v: &str| v.len() > MAX_FIELD_CHARS || v.chars().any(char::is_control);
+    let mut out = VantaScope::default();
+    for h in scope.hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
+        if bad(h) {
+            return Err("A host pattern is not valid".into());
+        }
+        if !out.hosts.iter().any(|x| x == h) {
+            out.hosts.push(h.to_string());
+        }
+    }
+    for r in &scope.repositories {
+        let (repository, branch) = (r.repository.trim(), r.branch.trim());
+        if repository.is_empty() {
+            continue;
+        }
+        if bad(repository) || bad(branch) {
+            return Err("A repository or its branch is not valid".into());
+        }
+        if out.repositories.iter().any(|x| x.repository == repository) {
+            return Err(format!("{repository} is listed twice"));
+        }
+        out.repositories.push(VantaRepository { repository: repository.to_string(), branch: branch.to_string() });
+    }
+    if out.hosts.len() > MAX_SCOPE_ENTRIES || out.repositories.len() > MAX_SCOPE_ENTRIES {
+        return Err(format!("At most {MAX_SCOPE_ENTRIES} host patterns and {MAX_SCOPE_ENTRIES} repositories"));
+    }
+    Ok(out)
 }
 
 /// The API host of a region.
@@ -166,18 +236,18 @@ pub async fn check(api: &dyn VantaApi, conn: &Connection) -> VantaTest {
     }
 }
 
-/// `vanta_connections`' id, api_url, client_id, resource_ids and updated_at (epoch ms).
-type SavedRow = (String, String, String, sqlx::types::Json<HashMap<String, String>>, i64);
+/// `vanta_connections`' id, api_url, client_id, resource_ids, scope and updated_at (epoch ms).
+type SavedRow = (String, String, String, sqlx::types::Json<HashMap<String, String>>, sqlx::types::Json<VantaScope>, i64);
 /// `vanta_sync_results`' resource_type, synced_at (epoch ms), sent, accepted, rejected and error.
 type ResultRow = (String, i64, i32, i32, i32, Option<String>);
 
 async fn saved(st: &AppState, org: &str) -> Result<Option<(String, VantaConnection)>, sqlx::Error> {
     let row: Option<SavedRow> =
-        sqlx::query_as("SELECT id::text, api_url, client_id, resource_ids, (extract(epoch FROM updated_at) * 1000)::bigint FROM vanta_connections WHERE org_id = $1")
+        sqlx::query_as("SELECT id::text, api_url, client_id, resource_ids, scope, (extract(epoch FROM updated_at) * 1000)::bigint FROM vanta_connections WHERE org_id = $1")
             .bind(org)
             .fetch_optional(&st.postgres)
             .await?;
-    Ok(row.map(|(id, api_url, client_id, ids, updated_at)| (id, VantaConnection { region: region_of(&api_url).into(), client_id, resource_ids: ids.0, updated_at })))
+    Ok(row.map(|(id, api_url, client_id, ids, scope, updated_at)| (id, VantaConnection { region: region_of(&api_url).into(), client_id, resource_ids: ids.0, scope: scope.0, updated_at })))
 }
 
 /// A type's status: what creating its resource needs, and its last sync.
@@ -230,12 +300,13 @@ pub async fn get_vanta(State(st): State<AppState>, OrgId(org): OrgId) -> ApiResu
     responses((status = 200, body = VantaStatus), (status = 400, body = crate::error::ErrorBody)), tag = "integrations")]
 pub async fn put_vanta(State(st): State<AppState>, Admin(ctx): Admin, Json(input): Json<VantaInput>) -> ApiResult<VantaStatus> {
     let (api_url, client_id, resource_ids) = validate(&input).map_err(ApiError::BadRequest)?;
+    let scope = input.scope.as_ref().map(validate_scope).transpose().map_err(ApiError::BadRequest)?;
     let secret = secret_for(&st, &ctx.org_id, &input, &client_id).await?;
     let mut tx = st.postgres.begin().await?;
     sqlx::query(
-        "INSERT INTO vanta_connections (org_id, api_url, client_id, client_secret_enc, resource_ids, updated_by) VALUES ($1, $2, $3, $4, $5, $6::uuid) \
+        "INSERT INTO vanta_connections (org_id, api_url, client_id, client_secret_enc, resource_ids, updated_by, scope) VALUES ($1, $2, $3, $4, $5, $6::uuid, COALESCE($7, '{}'::jsonb)) \
          ON CONFLICT (org_id) DO UPDATE SET api_url = EXCLUDED.api_url, client_id = EXCLUDED.client_id, client_secret_enc = EXCLUDED.client_secret_enc, \
-         resource_ids = EXCLUDED.resource_ids, updated_by = EXCLUDED.updated_by, updated_at = now()",
+         resource_ids = EXCLUDED.resource_ids, updated_by = EXCLUDED.updated_by, scope = COALESCE($7, vanta_connections.scope), updated_at = now()",
     )
     .bind(&ctx.org_id)
     .bind(&api_url)
@@ -243,6 +314,7 @@ pub async fn put_vanta(State(st): State<AppState>, Admin(ctx): Admin, Json(input
     .bind(st.secrets.encrypt(&secret))
     .bind(sqlx::types::Json(&resource_ids))
     .bind(&ctx.user_id)
+    .bind(scope.map(sqlx::types::Json))
     .execute(&mut *tx)
     .await?;
     // A type no longer sent has no last sync to show.
@@ -283,8 +355,41 @@ pub async fn delete_vanta(State(st): State<AppState>, Admin(ctx): Admin) -> Resu
 pub async fn test_vanta(State(st): State<AppState>, Admin(ctx): Admin, Json(input): Json<VantaInput>) -> ApiResult<VantaTest> {
     let (api_url, client_id, resource_ids) = validate(&input).map_err(ApiError::BadRequest)?;
     let client_secret = secret_for(&st, &ctx.org_id, &input, &client_id).await?;
-    let conn = Connection { id: String::new(), api_url, client_id, client_secret, resource_ids };
+    let conn = Connection { id: String::new(), api_url, client_id, client_secret, resource_ids, scope: VantaScope::default() };
     Ok(Json(check(&Rest, &conn).await))
+}
+
+/// What a scope would send, without sending or saving anything (admins).
+#[utoipa::path(post, path = "/api/v1/integrations/vanta/preview", operation_id = "vanta_preview", request_body = VantaScope,
+    responses((status = 200, body = VantaPreview), (status = 400, body = crate::error::ErrorBody)), tag = "integrations")]
+pub async fn preview_vanta(State(st): State<AppState>, Admin(ctx): Admin, Json(input): Json<VantaScope>) -> ApiResult<VantaPreview> {
+    let scope = validate_scope(&input).map_err(ApiError::BadRequest)?;
+    let org = &ctx.org_id;
+    let (resources, mut known) = tokio::try_join!(scope::resources(&st, org, &scope), scope::repositories(&st, org))?;
+    let evidence = vulnerabilities::collect_of(&st, org, &scope, resources.ids()).await?;
+    for r in &scope.repositories {
+        known.entry(r.repository.clone()).or_default();
+    }
+    let severities = || evidence.vulnerabilities.iter().filter_map(|v| v["severity"].as_f64());
+    let mut per_component: HashMap<&str, usize> = HashMap::new();
+    for v in &evidence.vulnerabilities {
+        *per_component.entry(v["vulnerableComponentUniqueId"].as_str().unwrap_or_default()).or_default() += 1;
+    }
+    Ok(Json(VantaPreview {
+        hosts: resources.hosts.len(),
+        hosts_total: resources.hosts_total,
+        images: resources.images.len(),
+        images_total: resources.images_total,
+        components: evidence.components.len(),
+        vulnerabilities: evidence.vulnerabilities.len(),
+        critical: severities().filter(|s| *s >= 9.0).count(),
+        high: severities().filter(|s| (7.0..9.0).contains(s)).count(),
+        limit: MAX_RESOURCES,
+        repositories: known
+            .into_iter()
+            .map(|(repository, branches)| VantaRepositoryPreview { vulnerabilities: per_component.get(format!("repository:{repository}").as_str()).copied().unwrap_or(0), repository, branches })
+            .collect(),
+    }))
 }
 
 /// Syncs now instead of within the hour (admins).
@@ -327,9 +432,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_scope_is_trimmed_and_checked() {
+        let scope = |v: serde_json::Value| validate_scope(&serde_json::from_value(v).unwrap());
+        let ok = scope(json!({"hosts": [" *-shop-prod ", "", "*-shop-prod"], "repositories": [{"repository": " example-org/storefront ", "branch": " main "}, {"repository": ""}]})).unwrap();
+        assert_eq!(ok, VantaScope { hosts: vec!["*-shop-prod".into()], repositories: vec![VantaRepository { repository: "example-org/storefront".into(), branch: "main".into() }] });
+        assert!(scope(json!({"hosts": ["a\nb"]})).is_err());
+        assert!(scope(json!({"repositories": [{"repository": "example-org/shop"}, {"repository": "example-org/shop", "branch": "main"}]})).unwrap_err().contains("twice"));
+    }
+
+    #[tokio::test]
+    async fn a_scope_is_previewed_saved_and_kept_when_left_out() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let a = crate::test_support::admin_of_new_org(st, "vanta-preview").await;
+        let package = crate::test_support::org("example-lib");
+        let advisory = format!("DEBIAN-CVE-2026-{}", crate::routes::metrics::now_ms());
+        sqlx::query("INSERT INTO cs_advisories (id, summary, severity, score) VALUES ($1, 'Example', 'critical', 9.8)").bind(&advisory).execute(&st.postgres).await.unwrap();
+        sqlx::query("INSERT INTO cs_version_matches (ecosystem, package, version, advisory_id) VALUES ('Debian:12', $1, '1', $2)").bind(&package).bind(&advisory).execute(&st.postgres).await.unwrap();
+        for host in ["node-1-shop-prod", "node-1-shop-dev"] {
+            let upload = serde_json::from_value(json!({"host": host, "entities": [{"kind": "host", "id": host, "heartbeat": true}]})).unwrap();
+            crate::routes::cloud_security::store_sbom(st, &a.org_id, &upload).await.unwrap();
+            sqlx::query("INSERT INTO csm_packages (org_id, entity_id, ecosystem, name, version) VALUES ($1, $2, 'Debian:12', $3, '1')").bind(&a.org_id).bind(host).bind(&package).execute(&st.postgres).await.unwrap();
+        }
+        sqlx::query("INSERT INTO cs_libraries (org_id, source, ecosystem, name, version, repository, branch) VALUES ($1, 'gitlab', 'Debian:12', $2, '1', 'example-org/storefront', 'develop')").bind(&a.org_id).bind(&package).execute(&st.postgres).await.unwrap();
+
+        let preview = |v: serde_json::Value| preview_vanta(State(st.clone()), Admin(a.clone()), Json(serde_json::from_value(v).unwrap()));
+        let all = preview(json!({})).await.unwrap().0;
+        assert_eq!((all.hosts, all.hosts_total, all.vulnerabilities, all.critical), (2, 2, 3, 3));
+        let scope = json!({"hosts": ["*-shop-prod"], "repositories": [{"repository": "example-org/storefront", "branch": "main"}]});
+        let p = preview(scope.clone()).await.unwrap().0;
+        assert_eq!((p.hosts, p.hosts_total, p.components, p.vulnerabilities), (1, 2, 1, 1));
+        assert_eq!(p.repositories, [VantaRepositoryPreview { repository: "example-org/storefront".into(), branches: vec!["develop".into()], vulnerabilities: 0 }], "main isn't scanned");
+
+        let body = json!({"region": "us", "clientId": "vci_example", "clientSecret": "vcs_SuperSecret-123", "scope": scope});
+        let saved = put_vanta(State(st.clone()), Admin(a.clone()), Json(input(body))).await.unwrap().0.connection.unwrap();
+        assert_eq!(saved.scope.hosts, ["*-shop-prod"]);
+        let kept = put_vanta(State(st.clone()), Admin(a.clone()), Json(input(json!({"region": "us", "clientId": "vci_example"})))).await.unwrap().0.connection.unwrap();
+        assert_eq!(kept.scope, saved.scope);
+        let conn = crate::vanta::sync::connection(st, &a.org_id).await.unwrap().unwrap();
+        let sent = vulnerabilities::collect(st, &a.org_id, &conn.scope).await.unwrap();
+        assert_eq!(sent.vulnerabilities.iter().map(|v| v["cveId"].as_str().unwrap()).collect::<Vec<_>>(), [advisory.trim_start_matches("DEBIAN-")]);
+        sqlx::query("DELETE FROM cs_advisories WHERE id = $1").bind(&advisory).execute(&st.postgres).await.unwrap();
+    }
+
     #[tokio::test]
     async fn testing_reports_whether_vanta_gives_a_token_without_echoing_the_secret() {
-        let conn = Connection { id: String::new(), api_url: "https://api.vanta.com".into(), client_id: "vci".into(), client_secret: "vcs_secret".into(), resource_ids: HashMap::new() };
+        let conn = Connection { id: String::new(), api_url: "https://api.vanta.com".into(), client_id: "vci".into(), client_secret: "vcs_secret".into(), resource_ids: HashMap::new(), scope: VantaScope::default() };
         assert!(check(&FakeVanta::default(), &conn).await.ok);
         let t = check(&FakeVanta { refuse_token: true, ..Default::default() }, &conn).await;
         assert!(!t.ok && t.message.starts_with("Vanta refused the credentials"), "{t:?}");

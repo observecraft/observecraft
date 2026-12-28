@@ -929,6 +929,7 @@ use crate::state::AppState;
         vanta_integration::put_vanta,
         vanta_integration::delete_vanta,
         vanta_integration::test_vanta,
+        vanta_integration::preview_vanta,
         vanta_integration::sync_vanta,
         authentik_integration::put_authentik,
         authentik_integration::delete_authentik,
@@ -1790,6 +1791,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/integrations/authentik", get(authentik_integration::get_authentik).put(authentik_integration::put_authentik).delete(authentik_integration::delete_authentik))
         .route("/api/v1/integrations/vanta", get(vanta_integration::get_vanta).put(vanta_integration::put_vanta).delete(vanta_integration::delete_vanta))
         .route("/api/v1/integrations/vanta/test", post(vanta_integration::test_vanta))
+        .route("/api/v1/integrations/vanta/preview", post(vanta_integration::preview_vanta))
         .route("/api/v1/integrations/vanta/sync", post(vanta_integration::sync_vanta))
         .route("/api/v1/integrations/authentik/test", axum::routing::post(authentik_integration::test_authentik))
         .route("/api/v1/integrations/authentik/sync", axum::routing::post(authentik_integration::sync_authentik))
@@ -2532,6 +2534,7 @@ mod tests {
             ("../vanta/users.rs", include_str!("../vanta/users.rs")),
             ("../vanta/custom.rs", include_str!("../vanta/custom.rs")),
             ("../vanta/findings.rs", include_str!("../vanta/findings.rs")),
+            ("../vanta/scope.rs", include_str!("../vanta/scope.rs")),
             ("../vanta/vulnerabilities.rs", include_str!("../vanta/vulnerabilities.rs")),
             ("connectors.rs", include_str!("connectors.rs")),
             ("connector_oauth.rs", include_str!("connector_oauth.rs")),

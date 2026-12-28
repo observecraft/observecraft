@@ -12,6 +12,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use super::api::{counts, VantaApi, VantaError};
+use super::scope::VantaScope;
 use crate::cloud::jobs::{Backoff, Crawler, Issue, JobKey, Outcome};
 use crate::state::AppState;
 
@@ -55,6 +56,8 @@ pub struct Connection {
     pub client_secret: String,
     /// The Developer Console's `resourceId` per resource type.
     pub resource_ids: HashMap<String, String>,
+    /// Which vulnerabilities are sent.
+    pub scope: VantaScope,
 }
 
 impl Connection {
@@ -139,23 +142,23 @@ pub async fn sync(api: &dyn VantaApi, conn: &Connection, resources: Vec<(&str, V
     (Outcome::Collected { end_ms: now_ms, metrics: accepted, points: sent_total, warning }, results)
 }
 
-/// `vanta_connections`' id, api_url, client_id, client_secret_enc and resource_ids.
-type ConnectionRow = (String, String, String, String, sqlx::types::Json<HashMap<String, String>>);
+/// `vanta_connections`' id, api_url, client_id, client_secret_enc, resource_ids and scope.
+type ConnectionRow = (String, String, String, String, sqlx::types::Json<HashMap<String, String>>, sqlx::types::Json<VantaScope>);
 
 /// The org's connection with its secret unsealed.
 pub async fn connection(st: &AppState, org: &str) -> Result<Option<Connection>, sqlx::Error> {
     let row: Option<ConnectionRow> =
-        sqlx::query_as("SELECT id::text, api_url, client_id, client_secret_enc, resource_ids FROM vanta_connections WHERE org_id = $1").bind(org).fetch_optional(&st.postgres).await?;
-    Ok(row.and_then(|(id, api_url, client_id, sealed, ids)| {
+        sqlx::query_as("SELECT id::text, api_url, client_id, client_secret_enc, resource_ids, scope FROM vanta_connections WHERE org_id = $1").bind(org).fetch_optional(&st.postgres).await?;
+    Ok(row.and_then(|(id, api_url, client_id, sealed, ids, scope)| {
         let client_secret = st.secrets.decrypt(&sealed).ok()?;
-        Some(Connection { id, api_url, client_id, client_secret, resource_ids: ids.0 })
+        Some(Connection { id, api_url, client_id, client_secret, resource_ids: ids.0, scope: scope.0 })
     }))
 }
 
 /// The resources of each of `types`, read from ObserveCraft (the vulnerabilities once for both their types).
-async fn collect(st: &AppState, org: &str, types: &[&'static str], now_ms: i64) -> Result<Vec<(&'static str, Vec<Value>)>, crate::error::ApiError> {
+async fn collect(st: &AppState, org: &str, types: &[&'static str], scope: &VantaScope, now_ms: i64) -> Result<Vec<(&'static str, Vec<Value>)>, crate::error::ApiError> {
     let needs_vulnerabilities = types.iter().any(|t| matches!(*t, "vulnerable_component" | "package_vulnerability"));
-    let mut vulnerabilities = if needs_vulnerabilities { super::vulnerabilities::collect(st, org).await? } else { Default::default() };
+    let mut vulnerabilities = if needs_vulnerabilities { super::vulnerabilities::collect(st, org, scope).await? } else { Default::default() };
     let mut out = Vec::new();
     for t in types {
         let items = match *t {
@@ -214,7 +217,7 @@ impl Crawler for VantaCrawler {
         if conn.id != job.account_id || job.scope != SCOPE {
             return Ok(Outcome::Idle);
         }
-        let resources = match collect(st, &job.org_id, &conn.types(), now_ms).await {
+        let resources = match collect(st, &job.org_id, &conn.types(), &conn.scope, now_ms).await {
             Ok(r) => r,
             Err(e) => return Ok(Outcome::Failed(Issue { kind: "other", message: format!("Reading ObserveCraft's records failed: {e}"), missing_action: None, backoff: Backoff::Exponential })),
         };
@@ -276,6 +279,7 @@ mod tests {
             client_id: "vci_example".into(),
             client_secret: "vcs_secret".into(),
             resource_ids: ids.iter().map(|(t, id)| (t.to_string(), id.to_string())).collect(),
+            scope: VantaScope::default(),
         }
     }
 

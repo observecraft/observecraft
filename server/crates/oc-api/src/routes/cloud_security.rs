@@ -36,7 +36,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 
 /// SBOMs older than this are of resources gone.
-const STALE_DAYS: i32 = 7;
+pub(crate) const STALE_DAYS: i32 = 7;
 
 /// Hosts and images not seen for this long are removed with their packages ([`prune_stale_sboms`]).
 pub const SBOM_RETENTION_DAYS: i32 = 30;
@@ -224,6 +224,16 @@ pub async fn store_sbom(st: &AppState, org: &str, upload: &SbomUpload) -> Result
         .bind(&e.tags)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO csm_sbom_sightings (org_id, entity_id, host, in_use) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (org_id, entity_id, host) DO UPDATE SET in_use = EXCLUDED.in_use, last_seen = now()",
+        )
+        .bind(org)
+        .bind(&e.id)
+        .bind(&upload.host)
+        .bind(e.in_use || e.kind == "host")
+        .execute(&mut *tx)
+        .await?;
         if !(e.heartbeat && e.components.is_empty()) {
             let mut seen = HashSet::new();
             let (mut ecos, mut names, mut versions, mut purls) = (vec![], vec![], vec![], vec![]);
@@ -339,18 +349,23 @@ pub struct VulnScope {
     /// Only on running images (and hosts).
     pub running: bool,
     pub advisory: Option<String>,
+    /// Only these hosts and images (by id).
+    pub resources: Option<Vec<String>>,
 }
 
 /// Removes the hosts and images of every org not seen for [`SBOM_RETENTION_DAYS`], with their packages, a hundred
 /// at a time (an image has hundreds of packages): the pages read the last [`STALE_DAYS`] only, but every read and
 /// the matching pass go through the packages. Every server runs it; a repeated delete removes nothing.
 pub async fn prune_stale_sboms(pg: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
+    // An image outlives the nodes that had it.
+    sqlx::query("DELETE FROM csm_sbom_sightings WHERE last_seen < now() - make_interval(days => $1)").bind(SBOM_RETENTION_DAYS).execute(pg).await?;
     let mut removed = 0;
     loop {
         let n: i64 = sqlx::query_scalar(
             "WITH gone AS (DELETE FROM csm_sbom_entities WHERE (org_id, id) IN \
                (SELECT org_id, id FROM csm_sbom_entities WHERE last_seen < now() - make_interval(days => $1) LIMIT 100) RETURNING org_id, id), \
-             packages AS (DELETE FROM csm_packages p USING gone g WHERE p.org_id = g.org_id AND p.entity_id = g.id) \
+             packages AS (DELETE FROM csm_packages p USING gone g WHERE p.org_id = g.org_id AND p.entity_id = g.id), \
+             sightings AS (DELETE FROM csm_sbom_sightings s USING gone g WHERE s.org_id = g.org_id AND s.entity_id = g.id) \
              SELECT count(*) FROM gone",
         )
         .bind(SBOM_RETENTION_DAYS)
@@ -370,14 +385,15 @@ const VULN_ROWS: &str = "SELECT e.id AS entity_id, e.kind, e.name AS entity_name
      FROM csm_sbom_entities e JOIN csm_packages p ON p.org_id = e.org_id AND p.entity_id = e.id \
      JOIN cs_version_matches m ON m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version JOIN cs_advisories a ON a.id = m.advisory_id \
      WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) AND a.withdrawn IS NULL \
-     AND (cardinality($3::text[]) = 0 OR a.severity = ANY($3)) AND (NOT $4 OR e.in_use) AND ($5::text IS NULL OR m.advisory_id = $5)";
+     AND (cardinality($3::text[]) = 0 OR a.severity = ANY($3)) AND (NOT $4 OR e.in_use) AND ($5::text IS NULL OR m.advisory_id = $5) \
+     AND ($6::text[] IS NULL OR e.id = ANY($6))";
 
 pub async fn infra_vulnerabilities(st: &AppState, org: &str) -> Result<Vec<InfraVulnerability>, ApiError> {
     infra_vulnerabilities_in(st, org, &VulnScope::default()).await
 }
 
 pub async fn infra_vulnerabilities_in(st: &AppState, org: &str, scope: &VulnScope) -> Result<Vec<InfraVulnerability>, ApiError> {
-    let rows: Vec<VulnRow> = sqlx::query_as(VULN_ROWS).bind(org).bind(STALE_DAYS).bind(&scope.severities).bind(scope.running).bind(&scope.advisory).fetch_all(&st.postgres).await?;
+    let rows: Vec<VulnRow> = sqlx::query_as(VULN_ROWS).bind(org).bind(STALE_DAYS).bind(&scope.severities).bind(scope.running).bind(&scope.advisory).bind(&scope.resources).fetch_all(&st.postgres).await?;
     // Each advisory's text once, not once per package of every host and image.
     let ids: Vec<&str> = rows.iter().map(|r| r.advisory_id.as_str()).collect::<HashSet<_>>().into_iter().collect();
     let (meta, triage, kev) = tokio::try_join!(
@@ -396,13 +412,14 @@ fn infra_vulnerabilities_of(rows: Vec<VulnRow>, meta: &HashMap<String, AdvisoryM
         .filter_map(|r| {
             let a = meta.get(&r.advisory_id)?;
             let key = format!("csm-vuln:{}:{}:{}", r.advisory_id, r.entity_id, r.name);
-            let cve = a.aliases.iter().find(|x| x.starts_with("CVE-")).cloned();
+            let cve = model::cve_of(&r.advisory_id, &a.aliases);
+            let exploit_available = a.aliases.iter().chain(&cve).any(|x| kev.contains(x));
             Some(InfraVulnerability {
                 status: triage.get(&key).cloned().unwrap_or_else(|| "open".into()),
                 key,
                 title: model::vulnerability_title(&a.summary, &a.details, &r.name, cve.as_deref(), &r.advisory_id),
                 cve,
-                exploit_available: a.aliases.iter().any(|x| kev.contains(x)),
+                exploit_available,
                 aliases: a.aliases.clone(),
                 severity: a.severity.clone(),
                 score: a.score.map(|s| (s as f64 * 10.0).round() / 10.0),
@@ -494,12 +511,13 @@ pub async fn infra_inbox(st: &AppState, org: &str, severities: &[String]) -> Res
         .into_iter()
         .filter_map(|r| {
             let a = meta.get(&r.advisory_id)?;
-            let cve = a.aliases.iter().find(|x| x.starts_with("CVE-")).cloned();
+            let cve = model::cve_of(&r.advisory_id, &a.aliases);
+            let exploit_available = a.aliases.iter().chain(&cve).any(|x| kev.contains(x));
             Some(InfraInboxItem {
                 title: model::vulnerability_title(&a.summary, &a.details, &r.package, cve.as_deref(), &r.advisory_id),
                 cve,
                 severity: a.severity.clone(),
-                exploit_available: a.aliases.iter().any(|x| kev.contains(x)),
+                exploit_available,
                 advisory_id: r.advisory_id,
                 package: r.package,
                 fixed: r.fixed,
@@ -1177,7 +1195,7 @@ pub async fn cves(State(st): State<AppState>, ctx: AuthContext, Query(q): Query<
         rows: rows
             .into_iter()
             .map(|r| CveRow {
-                cve: r.aliases.iter().find(|a| a.starts_with("CVE-")).cloned(),
+                cve: model::cve_of(&r.id, &r.aliases),
                 exploited: r.aliases.iter().any(|a| kev.contains(a)),
                 impacted_libraries: libraries.get(&r.id).map_or(0, HashSet::len),
                 impacted_resources: resources.get(&r.id).copied().unwrap_or(0),
@@ -1711,6 +1729,21 @@ mod tests {
         let heartbeat: SbomUpload = serde_json::from_value(serde_json::json!({"host": "i-0a1b2c3d4e5f60001", "entities": [{"kind": "host", "id": "i-0a1b2c3d4e5f60001", "heartbeat": true}]})).unwrap();
         store_sbom(st, &org, &heartbeat).await.unwrap();
         assert_eq!(infra_vulnerabilities(st, &org).await.unwrap().len(), v.len());
+    }
+
+    /// An image runs where some host runs it, whichever host reported it last.
+    #[tokio::test]
+    async fn each_host_that_has_an_image_is_kept_with_whether_it_runs_it() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "sightings").await;
+        for (host, in_use) in [("node-1-shop-prod", true), ("node-2-shop-prod", false), ("node-3-shop-dev", false)] {
+            let upload: SbomUpload = serde_json::from_value(serde_json::json!({"host": host, "entities": [{"kind": "container_image", "id": "sha256:abc", "repoTags": ["storefront-api:1"], "inUse": in_use, "heartbeat": true}]})).unwrap();
+            store_sbom(st, &org, &upload).await.unwrap();
+        }
+        let mut seen: Vec<(String, bool)> = sqlx::query_as("SELECT host, in_use FROM csm_sbom_sightings WHERE org_id = $1 AND entity_id = 'sha256:abc'").bind(&org).fetch_all(&st.postgres).await.unwrap();
+        seen.sort();
+        assert_eq!(seen, [("node-1-shop-prod".to_string(), true), ("node-2-shop-prod".to_string(), false), ("node-3-shop-dev".to_string(), false)]);
     }
 
     /// Hosts and images not seen for [`SBOM_RETENTION_DAYS`] are removed with their packages; the others stay.

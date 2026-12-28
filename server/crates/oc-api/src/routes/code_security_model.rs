@@ -253,6 +253,15 @@ pub fn vulnerability_title(summary: &str, details: &str, package: &str, cve: Opt
     format!("{}…", first.chars().take(TITLE_CHARS).collect::<String>().trim_end())
 }
 
+/// An advisory's CVE: among its aliases, else in its id (distributions' are `DEBIAN-CVE-2026-1001`, without aliases).
+pub fn cve_of(advisory_id: &str, aliases: &[String]) -> Option<String> {
+    if let Some(alias) = aliases.iter().find(|a| a.starts_with("CVE-")) {
+        return Some(alias.clone());
+    }
+    let cve = &advisory_id[advisory_id.find("CVE-")?..];
+    cve[4..].starts_with(|c: char| c.is_ascii_digit()).then(|| cve.to_string())
+}
+
 /// An advisory's affected ranges of one package (a `cs_advisory_packages` row).
 #[derive(Debug, Clone, Default, sqlx::FromRow)]
 pub struct AdvisoryPackageRanges {
@@ -1172,6 +1181,18 @@ pub fn parse_iast(json: &str) -> Vec<IastVulnerability> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_distributions_advisory_names_its_cve() {
+        let none: Vec<String> = vec![];
+        assert_eq!(cve_of("DEBIAN-CVE-2026-1001", &none).as_deref(), Some("CVE-2026-1001"));
+        assert_eq!(cve_of("UBUNTU-CVE-2026-1001", &none).as_deref(), Some("CVE-2026-1001"));
+        assert_eq!(cve_of("CVE-2026-1001", &none).as_deref(), Some("CVE-2026-1001"));
+        assert_eq!(cve_of("GHSA-aaaa-bbbb-cccc", &["CVE-2026-1002".to_string()]).as_deref(), Some("CVE-2026-1002"), "the aliases first");
+        assert_eq!(cve_of("GHSA-aaaa-bbbb-cccc", &none), None);
+        assert_eq!(cve_of("USN-1234-1", &none), None);
+        assert_eq!(cve_of("ALPINE-CVE-", &none), None);
+    }
     use serde_json::json;
 
     #[test]

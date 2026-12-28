@@ -298,7 +298,8 @@ or SDK features.
   `api.vanta.com` / `api.vanta-gov.com`) every hour on the cloud crawlers' jobs (provider `vanta`, one job per
   connection: Vanta keeps one token per app); each `PUT /v1/resources/<type>` is the type's full state (≤ 10,000),
   results per type in `vanta_sync_results`. What Vanta reads from Datadog: members (`user_account`), Cloud Security's and
-  Code Security's open vulnerabilities (`vulnerable_component` then `package_vulnerability`), misconfigurations
+  Code Security's open vulnerabilities (`vulnerable_component` then `package_vulnerability`; only what runs, within the
+  connection's scope of hosts, repositories and release branches: `vanta/scope.rs`, `csm_sbom_sightings`), misconfigurations
   (`security_task`), and monitors, SIEM detection rules and log indexes as custom resources (`vanta/custom.rs` gives
   their schemas, shown on the page); beyond it, security signals as `security_task` too (`vanta/findings.rs`). Custom
   resources need a Private app on a customer account. Not sent: SIEM notification rules, identity risks and attack
