@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.0](https://github.com/observecraft/observecraft/compare/v0.31.3...v0.32.0) (2026-12-28)
+
+
+### Features
+
+* **vanta:** send only what runs in production, and speed up Code Security ([63f37be](https://github.com/observecraft/observecraft/commit/63f37be429c7824bc3e736b5119296d29fc72129))
+
 ## [0.31.3](https://github.com/observecraft/observecraft/compare/v0.31.2...v0.31.3) (2026-12-23)
 
 
