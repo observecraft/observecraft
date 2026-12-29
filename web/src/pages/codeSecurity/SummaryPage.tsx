@@ -53,13 +53,15 @@ function Counts({ title, counts, to }: { title: string; counts: SeverityCounts; 
 export function SummaryPage() {
   const q = useQuery({ queryKey: ['code-security', 'summary'], queryFn: ({ signal }) => summary(signal) });
   const [more, setMore] = useState(false);
-  const [groupBy, setGroupBy] = useState<'service' | 'repository'>('service');
+  const [chosenGroup, setGroupBy] = useState<'service' | 'repository' | null>(null);
   const option = useMemo(() => (q.data ? history(q.data) : null), [q.data]);
   if (q.isPending) return <Loading label="Loading Code Security…" />;
   if (q.isError) return <ErrorState error={q.error} onRetry={() => q.refetch()} />;
   const s = q.data;
   const impacted = s.emerging.filter((a) => a.impacted);
   const emerging = more ? s.emerging : s.emerging.slice(0, 1);
+  // Until chosen, the grouping that has something: without tracers, only repositories do.
+  const groupBy = chosenGroup ?? (s.byService.length || !s.byRepository.length ? 'service' : 'repository');
   const groups = groupBy === 'service' ? s.byService : s.byRepository;
   const libTotal = s.libraries.critical + s.libraries.high + s.libraries.medium + s.libraries.low + s.libraries.unknown;
   const jump = (id: string) => document.getElementById(`cs-${id}`)?.scrollIntoView({ behavior: 'smooth' });

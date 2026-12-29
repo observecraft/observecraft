@@ -253,6 +253,19 @@ pub fn vulnerability_title(summary: &str, details: &str, package: &str, cve: Opt
     format!("{}…", first.chars().take(TITLE_CHARS).collect::<String>().trim_end())
 }
 
+/// Directories of installed third-party packages: what a scanner finds there isn't the repository's code.
+pub fn is_vendored(file: &str) -> bool {
+    file.split('/').any(|d| matches!(d, ".pnpm-store" | "node_modules" | ".terraform" | ".venv" | "site-packages"))
+}
+
+/// Files of tests, examples and documentation: not what runs.
+pub fn is_support_file(file: &str) -> bool {
+    let (dirs, name) = file.rsplit_once('/').unwrap_or(("", file));
+    dirs.split('/').any(|d| matches!(d.to_ascii_lowercase().as_str(), "test" | "tests" | "__tests__" | "e2e" | "spec" | "fixtures" | "testdata" | "example" | "examples" | "doc" | "docs" | "benchmark" | "benchmarks"))
+        || [".test.", ".spec.", "_test."].iter().any(|t| name.contains(t))
+        || name.starts_with("test_")
+}
+
 /// An advisory's CVE: among its aliases, else in its id (distributions' are `DEBIAN-CVE-2026-1001`, without aliases).
 pub fn cve_of(advisory_id: &str, aliases: &[String]) -> Option<String> {
     if let Some(alias) = aliases.iter().find(|a| a.starts_with("CVE-")) {
@@ -701,6 +714,35 @@ pub fn osv_batch_advisories(res: &Value) -> std::collections::BTreeMap<String, (
     ids
 }
 
+/// The version of [`parse_osv`]: advisories stored by an older one are fetched again.
+pub const OSV_PARSER: i16 = 2;
+
+/// The distribution's own rating of a vulnerability in its packages: Ubuntu's priority, or Debian's urgency when every
+/// affected release has one. It knows how the package is built and used; the CVSS score doesn't (Debian calls
+/// "unimportant" what NVD scores 9.8). None: not rated (yet), and the score stands.
+fn distribution_severity(v: &Value) -> Option<&'static str> {
+    let rating = |s: &str| match s.trim_end_matches('*') {
+        "unimportant" | "negligible" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "critical" => Some("critical"),
+        _ => None,
+    };
+    let list = |k: &str| v.get(k).and_then(Value::as_array).into_iter().flatten();
+    if let Some(s) = list("severity").find(|s| s["type"] == "Ubuntu") {
+        return rating(s["score"].as_str()?);
+    }
+    let mut worst: Option<&'static str> = None;
+    for a in list("affected") {
+        if !a["package"]["ecosystem"].as_str().is_some_and(|e| e.starts_with("Debian")) {
+            return None;
+        }
+        let r = rating(a["ecosystem_specific"]["urgency"].as_str()?)?;
+        worst = worst.filter(|w| severity_rank(w) >= severity_rank(r)).or(Some(r));
+    }
+    worst
+}
+
 /// An OSV record (`https://ossf.github.io/osv-schema/`) as an advisory.
 pub fn parse_osv(v: &Value) -> Option<Advisory> {
     let id = v.get("id")?.as_str()?.to_string();
@@ -712,6 +754,8 @@ pub fn parse_osv(v: &Value) -> Option<Advisory> {
         if kind == "CVSS_V3" {
             vector = val.to_string();
             score = cvss3_score(val);
+        } else if kind == "Ubuntu" {
+            continue;
         } else if vector.is_empty() {
             vector = val.to_string();
         }
@@ -724,7 +768,7 @@ pub fn parse_osv(v: &Value) -> Option<Advisory> {
         "LOW" => "low",
         _ => "unknown",
     });
-    let severity = score.map(severity_of_score).or(db_severity).unwrap_or("unknown").to_string();
+    let severity = distribution_severity(v).or(score.map(severity_of_score)).or(db_severity).unwrap_or("unknown").to_string();
     let cwes = db.and_then(|d| d.get("cwe_ids")).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let refs = v
         .get("references")
@@ -1194,6 +1238,34 @@ mod tests {
         assert_eq!(cve_of("ALPINE-CVE-", &none), None);
     }
     use serde_json::json;
+
+    #[test]
+    fn a_distributions_rating_wins_over_the_score() {
+        let critical = json!({"type": "CVSS_V3", "score": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"});
+        let debian = |urgencies: &[&str]| {
+            let affected: Vec<Value> = urgencies.iter().map(|u| json!({"package": {"name": "example-libc", "ecosystem": "Debian:12"}, "ecosystem_specific": {"urgency": u}})).collect();
+            parse_osv(&json!({"id": "DEBIAN-CVE-2026-1", "severity": [critical], "affected": affected})).unwrap()
+        };
+        let a = debian(&["unimportant", "unimportant"]);
+        assert_eq!((a.severity.as_str(), a.score), ("low", Some(9.8)), "the score is kept as it is");
+        assert_eq!(debian(&["low", "medium"]).severity, "medium", "the worst release's");
+        assert_eq!(debian(&["low", "not yet assigned"]).severity, "critical", "a release not rated yet: the score");
+        let ubuntu = |priority: &str| parse_osv(&json!({"id": "UBUNTU-CVE-2026-1", "severity": [critical, {"type": "Ubuntu", "score": priority}], "affected": []})).unwrap();
+        assert_eq!(ubuntu("negligible").severity, "low");
+        assert_eq!(ubuntu("high").severity, "high");
+        assert_eq!(ubuntu("untriaged").severity, "critical");
+        assert!(ubuntu("low").vector.starts_with("CVSS:3.0"));
+        assert_eq!(parse_osv(&json!({"id": "GHSA-1", "severity": [critical], "affected": [{"package": {"name": "left-pad", "ecosystem": "npm"}}]})).unwrap().severity, "critical");
+    }
+
+    #[test]
+    fn third_party_and_support_files_are_told_apart() {
+        assert!(is_vendored(".pnpm-store/v3/files/a.js") && is_vendored("web/node_modules/x/key.pem") && !is_vendored("src/modules/a.js"));
+        for f in ["tests/a.py", "web/e2e/login.ts", "docs/package-lock.json", "src/cart.test.ts", "pkg/cart_test.go", "test_cart.py"] {
+            assert!(is_support_file(f), "{f}");
+        }
+        assert!(!is_support_file("src/contest/latest.py") && !is_support_file("package-lock.json"));
+    }
 
     #[test]
     fn vulnerability_titles_read_like_sentences_not_advisory_ids() {

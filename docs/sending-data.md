@@ -109,7 +109,7 @@ remote_configuration: { enabled: false }
 
 Turn profiling on in the Datadog tracing library as usual (for example `DD_PROFILING_ENABLED=true`). The library
 uploads a profile every minute to the Agent, and the Agent forwards it to `profiling_dd_url` (set in the examples
-above). Profiles are kept for 8 days.
+above). Profiles are kept for 3 days (`OC_RETENTION_PROFILES_DAYS`, the chart's `retention.profilesDays`).
 
 In APM → Profiles:
 - **Explorer**: CPU (or any other sample type) over time per service, each service's share, and a service's flame

@@ -403,3 +403,28 @@ a:hover {
   flex: none;
   vertical-align: middle;
 }
+
+/* A segmented control: two or three views of the same data. */
+.apm-seg {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.apm-seg button {
+  height: calc(var(--control-height) - 2px);
+  padding: 0 14px;
+  font-size: var(--fs-md);
+  color: var(--text-muted);
+}
+
+.apm-seg button + button {
+  border-left: 1px solid var(--border-strong);
+}
+
+.apm-seg button.active {
+  background: var(--primary-subtle);
+  color: var(--primary);
+  font-weight: var(--fw-medium);
+}

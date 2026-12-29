@@ -480,7 +480,7 @@ pub fn image_resource(id: &str, name: &str, env: &str, tags: Vec<String>) -> Tag
 }
 
 /// A service's latest metadata on its spans.
-#[derive(clickhouse::Row, Deserialize, Clone, Debug, Default)]
+#[derive(clickhouse::Row, Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ServiceGitMeta {
     pub service: String,
     pub env: String,
@@ -517,6 +517,9 @@ pub fn service_resource(s: &ServiceGitMeta) -> TaggedResource {
 /// Spans looked at for services' metadata.
 const SERVICE_LOOKBACK_HOURS: u32 = 6;
 const MAX_SERVICES: u32 = 5000;
+/// Shared cache namespace of the services' metadata, and how long it is reused.
+const SERVICE_METADATA: &str = "service_metadata";
+const SERVICE_METADATA_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 /// SBOMs older than this are of images gone (as Cloud Security's).
 const IMAGE_STALE_DAYS: i32 = 7;
 
@@ -546,7 +549,9 @@ async fn services(st: &AppState, org: &str) -> Result<Vec<ServiceGitMeta>, ApiEr
         repo = first(&["ResourceAttributes['git.repository_url']", "SpanAttributes['_dd.git.repository_url']", "SpanAttributes['git.repository_url']", "ResourceAttributes['vcs.repository.url.full']"]),
         sha = first(&["ResourceAttributes['git.commit.sha']", "SpanAttributes['_dd.git.commit.sha']", "SpanAttributes['git.commit.sha']", "ResourceAttributes['vcs.ref.head.revision']"]),
     );
-    Ok(st.ch(org).query(&sql).fetch_all::<ServiceGitMeta>().await?)
+    // Reads the attributes of hours of spans, for metadata that changes with a deployment: shared for a few minutes.
+    let read = || async { st.ch(org).query(&sql).fetch_all::<ServiceGitMeta>().await.map_err(ApiError::from) };
+    Ok(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(SERVICE_METADATA, org, "", SERVICE_METADATA_TTL, read).await?))
 }
 
 /// A cloud resource as read: from the account scans' results or the crawlers' discovery.

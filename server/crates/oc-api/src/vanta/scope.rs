@@ -24,6 +24,8 @@ pub struct VantaScope {
     pub hosts: Vec<String>,
     /// The repositories whose libraries are sent; none: every repository.
     pub repositories: Vec<VantaRepository>,
+    /// Leave out the vulnerabilities no version fixes yet.
+    pub only_fixable: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug, Default, PartialEq)]
@@ -41,6 +43,10 @@ impl VantaScope {
 
     pub fn repository(&self, repository: &str, branch: &str) -> bool {
         self.repositories.is_empty() || self.repositories.iter().any(|r| r.repository == repository && (r.branch.is_empty() || r.branch == branch))
+    }
+
+    pub fn fix(&self, fixed: Option<&str>) -> bool {
+        !self.only_fixable || fixed.is_some()
     }
 
     /// Whether a library's occurrence is sent.
@@ -121,6 +127,7 @@ mod tests {
         VantaScope {
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             repositories: repositories.iter().map(|(r, b)| VantaRepository { repository: r.to_string(), branch: b.to_string() }).collect(),
+            only_fixable: false,
         }
     }
 

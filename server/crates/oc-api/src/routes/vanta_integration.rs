@@ -131,7 +131,7 @@ pub struct VantaPreview {
 /// The scope, checked and trimmed: empty entries dropped, one entry per repository.
 pub fn validate_scope(scope: &VantaScope) -> Result<VantaScope, String> {
     let bad = |v: &str| v.len() > MAX_FIELD_CHARS || v.chars().any(char::is_control);
-    let mut out = VantaScope::default();
+    let mut out = VantaScope { only_fixable: scope.only_fixable, ..Default::default() };
     for h in scope.hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
         if bad(h) {
             return Err("A host pattern is not valid".into());
@@ -436,7 +436,7 @@ mod tests {
     fn a_scope_is_trimmed_and_checked() {
         let scope = |v: serde_json::Value| validate_scope(&serde_json::from_value(v).unwrap());
         let ok = scope(json!({"hosts": [" *-shop-prod ", "", "*-shop-prod"], "repositories": [{"repository": " example-org/storefront ", "branch": " main "}, {"repository": ""}]})).unwrap();
-        assert_eq!(ok, VantaScope { hosts: vec!["*-shop-prod".into()], repositories: vec![VantaRepository { repository: "example-org/storefront".into(), branch: "main".into() }] });
+        assert_eq!(ok, VantaScope { hosts: vec!["*-shop-prod".into()], repositories: vec![VantaRepository { repository: "example-org/storefront".into(), branch: "main".into() }], only_fixable: false });
         assert!(scope(json!({"hosts": ["a\nb"]})).is_err());
         assert!(scope(json!({"repositories": [{"repository": "example-org/shop"}, {"repository": "example-org/shop", "branch": "main"}]})).unwrap_err().contains("twice"));
     }
@@ -464,6 +464,9 @@ mod tests {
         let p = preview(scope.clone()).await.unwrap().0;
         assert_eq!((p.hosts, p.hosts_total, p.components, p.vulnerabilities), (1, 2, 1, 1));
         assert_eq!(p.repositories, [VantaRepositoryPreview { repository: "example-org/storefront".into(), branches: vec!["develop".into()], vulnerabilities: 0 }], "main isn't scanned");
+
+        // The host's has no fix.
+        assert_eq!(preview(json!({"onlyFixable": true})).await.unwrap().0.vulnerabilities, 0);
 
         let body = json!({"region": "us", "clientId": "vci_example", "clientSecret": "vcs_SuperSecret-123", "scope": scope});
         let saved = put_vanta(State(st.clone()), Admin(a.clone()), Json(input(body))).await.unwrap().0.connection.unwrap();

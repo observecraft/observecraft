@@ -60,7 +60,7 @@ data:
       <!-- The other system logs have no TTL by default and grow until the disk is full (text_log
            records at trace level, ~2 GB a day on a small install): keep a week, text_log at
            information level for 3 days. A changed TTL makes ClickHouse rename the old table to
-           <name>_<n> and create a new one; drop the renamed ones by hand. -->
+           <name>_<n> and create a new one; the server drops the renamed ones a week later. -->
       <text_log><level>information</level><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></text_log>
       <query_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_log>
       <part_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></part_log>

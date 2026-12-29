@@ -248,6 +248,10 @@ pub async fn store_sbom(st: &AppState, org: &str, upload: &SbomUpload) -> Result
                 versions.push(v);
                 purls.push(c.purl.clone());
             }
+            let applies: Vec<bool> = {
+                let unused = unused_kernel(&e.kind, &names);
+                names.iter().map(|n| !(unused && n == GENERIC_KERNEL)).collect()
+            };
             sqlx::query("DELETE FROM csm_packages WHERE org_id = $1 AND entity_id = $2 AND NOT ((ecosystem, name, version) IN (SELECT * FROM UNNEST($3::text[], $4::text[], $5::text[])))")
                 .bind(org)
                 .bind(&e.id)
@@ -257,8 +261,8 @@ pub async fn store_sbom(st: &AppState, org: &str, upload: &SbomUpload) -> Result
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
-                "INSERT INTO csm_packages (org_id, entity_id, ecosystem, name, version, purl) SELECT $1, $2, * FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[]) \
-                 ON CONFLICT DO NOTHING",
+                "INSERT INTO csm_packages (org_id, entity_id, ecosystem, name, version, purl, applies) SELECT $1, $2, * FROM UNNEST($3::text[], $4::text[], $5::text[], $6::text[], $7::bool[]) \
+                 ON CONFLICT (org_id, entity_id, ecosystem, name, version) DO UPDATE SET applies = EXCLUDED.applies WHERE csm_packages.applies <> EXCLUDED.applies",
             )
             .bind(org)
             .bind(&e.id)
@@ -266,12 +270,22 @@ pub async fn store_sbom(st: &AppState, org: &str, upload: &SbomUpload) -> Result
             .bind(&names)
             .bind(&versions)
             .bind(&purls)
+            .bind(&applies)
             .execute(&mut *tx)
             .await?;
         }
         tx.commit().await?;
     }
     Ok(())
+}
+
+/// The kernel's source package on Debian and Ubuntu.
+const GENERIC_KERNEL: &str = "linux";
+
+/// Whether [`GENERIC_KERNEL`] isn't the kernel that runs: a container has none of its own, and on a host with a signed
+/// image of a flavour (`linux-signed-azure`) and none of the generic kernel (`linux-signed`), it is headers and tools.
+fn unused_kernel(kind: &str, names: &[String]) -> bool {
+    kind != "host" || (names.iter().any(|n| n.starts_with("linux-signed-")) && !names.iter().any(|n| n == "linux-signed"))
 }
 
 // ================================================================ vulnerabilities
@@ -384,7 +398,7 @@ const VULN_ROWS: &str = "SELECT e.id AS entity_id, e.kind, e.name AS entity_name
      (EXTRACT(EPOCH FROM p.first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM e.last_seen) * 1000)::bigint AS last_seen, m.advisory_id, m.fixed \
      FROM csm_sbom_entities e JOIN csm_packages p ON p.org_id = e.org_id AND p.entity_id = e.id \
      JOIN cs_version_matches m ON m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version JOIN cs_advisories a ON a.id = m.advisory_id \
-     WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) AND a.withdrawn IS NULL \
+     WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) AND p.applies AND a.withdrawn IS NULL \
      AND (cardinality($3::text[]) = 0 OR a.severity = ANY($3)) AND (NOT $4 OR e.in_use) AND ($5::text IS NULL OR m.advisory_id = $5) \
      AND ($6::text[] IS NULL OR e.id = ANY($6))";
 
@@ -442,6 +456,35 @@ fn infra_vulnerabilities_of(rows: Vec<VulnRow>, meta: &HashMap<String, AdvisoryM
         })
         .collect();
     out.sort_by(|a, b| model::severity_rank(&b.severity).cmp(&model::severity_rank(&a.severity)).then(b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)).then(a.key.cmp(&b.key)));
+    merge_same_cve(out)
+}
+
+/// One vulnerability per CVE of a resource's package: Debian and Ubuntu publish both the CVE's record and the notice
+/// that fixed it (DSA, DLA, USN). The CVE's record is kept; a fix or a mute of the other counts for it.
+fn merge_same_cve(list: Vec<InfraVulnerability>) -> Vec<InfraVulnerability> {
+    let mut at: HashMap<(String, String, String, String), usize> = HashMap::new();
+    let mut out: Vec<InfraVulnerability> = Vec::with_capacity(list.len());
+    for mut v in list {
+        let Some(cve) = v.cve.clone() else {
+            out.push(v);
+            continue;
+        };
+        let i = *at.entry((cve, v.resource_id.clone(), v.package.clone(), v.version.clone())).or_insert(out.len());
+        let Some(kept) = out.get_mut(i) else {
+            out.push(v);
+            continue;
+        };
+        let rank = |v: &InfraVulnerability| (v.severity != "unknown", v.advisory_id.contains("CVE-"));
+        if rank(&v) > rank(kept) {
+            std::mem::swap(kept, &mut v);
+        }
+        kept.fixed = kept.fixed.take().or(v.fixed);
+        kept.exploit_available |= v.exploit_available;
+        kept.first_seen = kept.first_seen.min(v.first_seen);
+        if kept.status == "open" {
+            kept.status = v.status;
+        }
+    }
     out
 }
 
@@ -486,14 +529,14 @@ pub async fn infra_inbox(st: &AppState, org: &str, severities: &[String]) -> Res
          m AS MATERIALIZED (SELECT x.ecosystem, x.package, x.version, x.advisory_id, x.fixed FROM cs_version_matches x JOIN cs_advisories a ON a.id = x.advisory_id \
            WHERE a.withdrawn IS NULL AND a.severity = ANY($3)), \
          pv AS MATERIALIZED (SELECT p.ecosystem, p.name, p.version, min(p.first_seen) AS first_seen, array_agg(DISTINCT e.name) AS resources, array_agg(DISTINCT e.kind) AS kinds \
-           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id \
+           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id AND p.applies \
            WHERE EXISTS (SELECT 1 FROM m WHERE m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version) GROUP BY 1, 2, 3), \
          o AS (SELECT m.advisory_id, pv.name AS package, m.fixed, pv.first_seen, r.resource, pv.kinds FROM pv \
            JOIN m ON m.ecosystem = pv.ecosystem AND m.package = pv.name AND m.version = pv.version CROSS JOIN LATERAL unnest(pv.resources) AS r(resource) \
            WHERE m.advisory_id NOT IN (SELECT advisory_id FROM muted) \
            UNION ALL \
            SELECT m.advisory_id, p.name, m.fixed, p.first_seen, e.name, ARRAY[e.kind] FROM muted JOIN m USING (advisory_id) \
-           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version JOIN e ON e.id = p.entity_id \
+           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version AND p.applies JOIN e ON e.id = p.entity_id \
            LEFT JOIN cs_triage t ON t.org_id = $1 AND t.key = 'csm-vuln:' || m.advisory_id || ':' || e.id || ':' || p.name WHERE COALESCE(t.status, 'open') = 'open') \
          SELECT advisory_id, min(package) AS package, min(fixed) AS fixed, (EXTRACT(EPOCH FROM min(first_seen)) * 1000)::bigint AS first_seen, \
          (array_agg(DISTINCT resource ORDER BY resource))[1:$4] AS resources, count(DISTINCT resource) AS resource_count, \
@@ -1050,12 +1093,12 @@ fn severity_of_rank(rank: i32) -> &'static str {
 pub async fn packages(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<Vec<InfraPackage>> {
     // Counted in the database: each package version with its resources, then its matched advisories.
     let rows: Vec<PackageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH pk AS (SELECT p.ecosystem, p.name, p.version, count(DISTINCT p.entity_id) AS resources, count(DISTINCT p.entity_id) FILTER (WHERE e.in_use) AS running, \
+        "WITH pk AS (SELECT p.ecosystem, p.name, p.version, count(DISTINCT p.entity_id) AS resources, count(DISTINCT p.entity_id) FILTER (WHERE e.in_use) AS running, bool_or(p.applies) AS applies, \
            (EXTRACT(EPOCH FROM min(p.first_seen)) * 1000)::bigint AS first_seen \
            FROM csm_packages p JOIN csm_sbom_entities e ON e.org_id = p.org_id AND e.id = p.entity_id \
            WHERE p.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) GROUP BY p.ecosystem, p.name, p.version ORDER BY p.name, p.version LIMIT 20000) \
          SELECT pk.ecosystem, pk.name, pk.version, pk.resources, pk.running, pk.first_seen, count(a.id) AS vulnerabilities, max({SEVERITY_RANK_SQL}) FILTER (WHERE a.id IS NOT NULL) AS max_rank \
-         FROM pk LEFT JOIN cs_version_matches m ON m.ecosystem = pk.ecosystem AND m.package = pk.name AND m.version = pk.version \
+         FROM pk LEFT JOIN cs_version_matches m ON m.ecosystem = pk.ecosystem AND m.package = pk.name AND m.version = pk.version AND pk.applies \
          LEFT JOIN cs_advisories a ON a.id = m.advisory_id AND a.withdrawn IS NULL \
          GROUP BY pk.ecosystem, pk.name, pk.version, pk.resources, pk.running, pk.first_seen ORDER BY pk.name, pk.version"
     )))
@@ -1141,7 +1184,7 @@ pub async fn cves(State(st): State<AppState>, ctx: AuthContext, Query(q): Query<
             sqlx::query_as::<_, (String, i64)>(
                 "SELECT m.advisory_id, count(DISTINCT e.id) FROM csm_sbom_entities e JOIN csm_packages p ON p.org_id = e.org_id AND p.entity_id = e.id \
                  JOIN cs_version_matches m ON m.ecosystem = p.ecosystem AND m.package = p.name AND m.version = p.version \
-                 WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) GROUP BY m.advisory_id",
+                 WHERE e.org_id = $1 AND e.last_seen > now() - make_interval(days => $2) AND p.applies GROUP BY m.advisory_id",
             )
             .bind(&ctx.org_id)
             .bind(STALE_DAYS)
@@ -1325,12 +1368,12 @@ async fn vulnerability_counts(st: &AppState, org: &str) -> Result<VulnCounts, Ap
         "WITH e AS MATERIALIZED (SELECT id, in_use FROM csm_sbom_entities WHERE org_id = $1 AND last_seen > now() - make_interval(days => $2)), \
          {MUTED_ADVISORIES}, \
          pv AS MATERIALIZED (SELECT p.ecosystem, p.name, p.version, count(*) AS n, count(*) FILTER (WHERE e.in_use) AS running \
-           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id GROUP BY 1, 2, 3), \
+           FROM e JOIN csm_packages p ON p.org_id = $1 AND p.entity_id = e.id AND p.applies GROUP BY 1, 2, 3), \
          o AS (SELECT m.advisory_id, m.fixed, pv.n, pv.running FROM pv JOIN cs_version_matches m ON m.ecosystem = pv.ecosystem AND m.package = pv.name AND m.version = pv.version \
            WHERE m.advisory_id NOT IN (SELECT advisory_id FROM muted) \
            UNION ALL \
            SELECT m.advisory_id, m.fixed, 1::bigint, CASE WHEN e.in_use THEN 1 ELSE 0 END::bigint FROM muted JOIN cs_version_matches m USING (advisory_id) \
-           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version JOIN e ON e.id = p.entity_id \
+           JOIN csm_packages p ON p.org_id = $1 AND p.ecosystem = m.ecosystem AND p.name = m.package AND p.version = m.version AND p.applies JOIN e ON e.id = p.entity_id \
            LEFT JOIN cs_triage t ON t.org_id = $1 AND t.key = 'csm-vuln:' || m.advisory_id || ':' || e.id || ':' || p.name WHERE COALESCE(t.status, 'open') = 'open') \
          SELECT count(DISTINCT o.advisory_id) AS total, count(DISTINCT o.advisory_id) FILTER (WHERE o.running > 0) AS running, \
          count(DISTINCT o.advisory_id) FILTER (WHERE {exploited}) AS exploit_available, count(DISTINCT o.advisory_id) FILTER (WHERE o.fixed IS NOT NULL) AS fix_available, \
@@ -1729,6 +1772,36 @@ mod tests {
         let heartbeat: SbomUpload = serde_json::from_value(serde_json::json!({"host": "i-0a1b2c3d4e5f60001", "entities": [{"kind": "host", "id": "i-0a1b2c3d4e5f60001", "heartbeat": true}]})).unwrap();
         store_sbom(st, &org, &heartbeat).await.unwrap();
         assert_eq!(infra_vulnerabilities(st, &org).await.unwrap().len(), v.len());
+    }
+
+    /// A kernel counts where it runs, and a CVE once per package however many records Debian and Ubuntu publish of it.
+    #[tokio::test]
+    async fn only_the_running_kernel_counts_and_a_cve_counts_once() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "csm-kernel").await;
+        let n = super::super::metrics::now_ms();
+        let cve = format!("CVE-2026-{n}");
+        let version = format!("5.15.0-{n}");
+        for (id, severity) in [(format!("USN-{n}-1"), "unknown"), (format!("UBUNTU-{cve}"), "low")] {
+            sqlx::query("INSERT INTO cs_advisories (id, aliases, summary, severity) VALUES ($1, $2, 'Example', $3)").bind(&id).bind(vec![cve.clone()]).bind(severity).execute(&st.postgres).await.unwrap();
+            for package in ["linux", "linux-azure"] {
+                sqlx::query("INSERT INTO cs_version_matches (ecosystem, package, version, advisory_id) VALUES ('Ubuntu:22.04:LTS', $1, $2, $3)").bind(package).bind(&version).bind(&id).execute(&st.postgres).await.unwrap();
+            }
+        }
+        let component = |name: &str| serde_json::json!({"name": name, "version": version, "purl": format!("pkg:deb/ubuntu/{name}@{version}?distro=ubuntu-22.04")});
+        let upload = |host: &str, names: &[&str]| serde_json::from_value::<SbomUpload>(serde_json::json!({"host": host, "entities": [{"kind": "host", "id": host, "components": names.iter().map(|n| component(n)).collect::<Vec<_>>()}]})).unwrap();
+        store_sbom(st, &org, &upload("node-azure", &["linux", "linux-azure", "linux-signed-azure"])).await.unwrap();
+        store_sbom(st, &org, &upload("node-generic", &["linux", "linux-signed"])).await.unwrap();
+        let mut found: Vec<(String, String, String)> = infra_vulnerabilities(st, &org).await.unwrap().into_iter().map(|v| (v.resource_id, v.package, v.advisory_id)).collect();
+        found.sort();
+        let record = format!("UBUNTU-{cve}");
+        assert_eq!(found, [("node-azure".to_string(), "linux-azure".to_string(), record.clone()), ("node-generic".to_string(), "linux".to_string(), record)]);
+        // Back to the generic kernel: its package counts again.
+        store_sbom(st, &org, &upload("node-azure", &["linux", "linux-signed"])).await.unwrap();
+        assert_eq!(infra_vulnerabilities(st, &org).await.unwrap().iter().filter(|v| v.resource_id == "node-azure" && v.package == "linux").count(), 1);
+        sqlx::query("DELETE FROM cs_advisories WHERE $1 = ANY(aliases)").bind(&cve).execute(&st.postgres).await.unwrap();
+        assert!(unused_kernel("container_image", &["linux".into()]));
     }
 
     /// An image runs where some host runs it, whichever host reported it last.

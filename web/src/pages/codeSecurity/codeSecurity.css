@@ -713,6 +713,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .cs-funnel {
@@ -928,6 +930,10 @@
 
 .cs-note code {
   font-size: var(--fs-sm);
+}
+
+.cs-card-head .apm-seg {
+  flex-shrink: 0;
 }
 
 .cs-card-head .apm-seg button,

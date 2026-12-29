@@ -936,30 +936,38 @@ struct CountRow {
     n: u64,
 }
 
-/// Matching logs per `step_ms`, per group (log monitors). Intervals without logs count as 0, so
-/// "fewer than N logs" monitors work and a quiet service reads 0 rather than no data.
-pub(crate) async fn log_counts(st: &AppState, org: &str, access: &LogAccess, search: &str, by: &[String], range: TimeRange, step_ms: i64) -> Result<Vec<super::metrics::Group>, ApiError> {
-    let terms = parse_query(search);
-    let s = scope(org, access, range, &terms, None);
-    let table = s.table;
-    let mut params = Vec::new();
-    let mut exprs = Vec::new();
+/// Counts of `plan`'s logs per `step_s` seconds and per `by` keys.
+fn log_counts_sql(plan: &Plan, by: &[String], step_s: i64) -> (String, Vec<Param>) {
+    let group = |exprs: &[String]| if exprs.is_empty() { "CAST([], 'Array(String)')".to_string() } else { format!("[{}]", exprs.join(", ")) };
+    let (mut params, mut exprs) = (Vec::new(), Vec::new());
     for k in by {
         let (e, p) = LogsSchema.field(k);
         exprs.push(format!("toString({e})"));
         params.extend(p);
     }
-    let g = if exprs.is_empty() { "CAST([], 'Array(String)')".to_string() } else { format!("[{}]", exprs.join(", ")) };
+    let bucket = |time: &str| format!("toInt64(toUnixTimestamp(toStartOfInterval({time}, INTERVAL {step_s} SECOND))) * 1000");
+    let logs = format!("SELECT {} AS g, {} AS ts, count() AS c FROM {} WHERE {} GROUP BY g, ts", group(&exprs), bucket("timestamp"), plan.logs.table, plan.logs.clause);
+    params.extend(plan.logs.params.iter().cloned());
+    let minutes = plan.agg.as_ref().map(|agg| {
+        let columns: Vec<String> = by.iter().map(|k| format!("toString({})", LOG_FACETS.column(k).unwrap_or("''"))).collect();
+        params.extend(agg.params.iter().cloned());
+        format!(" UNION ALL SELECT {} AS g, {} AS ts, sum(n) AS c FROM {} WHERE {} GROUP BY g, ts", group(&columns), bucket("minute"), agg.table, agg.clause)
+    });
+    (format!("SELECT g, ts, sum(c) AS n FROM ({logs}{}) GROUP BY g, ts ORDER BY g, ts", minutes.unwrap_or_default()), params)
+}
+
+/// Matching logs per `step_ms`, per group (log monitors). Intervals without logs count as 0, so
+/// "fewer than N logs" monitors work and a quiet service reads 0 rather than no data.
+pub(crate) async fn log_counts(st: &AppState, org: &str, access: &LogAccess, search: &str, by: &[String], range: TimeRange, step_ms: i64) -> Result<Vec<super::metrics::Group>, ApiError> {
+    let terms = parse_query(search);
     let step_s = (step_ms / 1000).max(1);
-    params.extend(s.params);
-    let rows = bind(
-        st.ch(org).query(&format!(
-            "SELECT {g} AS g, toInt64(toUnixTimestamp(toStartOfInterval(timestamp, INTERVAL {step_s} SECOND))) * 1000 AS ts, count() AS n \
-             FROM {table} WHERE {} GROUP BY g, ts ORDER BY g, ts",
-            s.clause
-        )),
-        &params,
-    )
+    let keys: Vec<&str> = by.iter().map(String::as_str).collect();
+    // Counts by minute answer steps of whole minutes over ranges long enough to be worth it.
+    let by_minute = step_s % 60 == 0 && range.to - range.from >= 3_600_000 && LOG_FACETS.covers(&terms, None) && keys.iter().all(|k| LOG_FACETS.column(k).is_some());
+    let since = if by_minute { log_aggregates::since(&st.ch(org), org, &LOG_FACETS).await? } else { None };
+    let plan = log_aggregates::plan(org, access, &LOG_FACETS, range, &terms, None, since, &keys);
+    let (sql, params) = log_counts_sql(&plan, by, step_s);
+    let rows = bind(st.ch(org).query(&sql), &params)
     .fetch_all::<CountRow>()
     .await?;
     let start = range.from - range.from.rem_euclid(step_s * 1000);
@@ -1213,6 +1221,18 @@ mod tests {
             assert_eq!(values(sql, own).await, values(reference, params).await, "services of {query:?}");
         }
         assert_eq!(used, 4);
+        // Counts per interval (monitors, Cloud SIEM's sources) through the aggregate equal the logs' own.
+        let by = ["source".to_string(), "service".to_string()];
+        let mut counts = Vec::new();
+        for since in [None, since] {
+            let terms = parse_query("env:prod -status:debug");
+            let plan = log_aggregates::plan(&org, &LogAccess::org_background(), &LOG_FACETS, range, &terms, None, since, &["source", "service"]);
+            assert_eq!(plan.agg.is_some(), since.is_some());
+            let (sql, params) = log_counts_sql(&plan, &by, 120);
+            counts.push(bind(ch.query(&sql), &params).fetch_all::<CountRow>().await.unwrap().into_iter().map(|r| (r.g, r.ts, r.n)).collect::<Vec<_>>());
+        }
+        assert!(!counts[0].is_empty());
+        assert_eq!(counts[1], counts[0]);
     }
 
     #[test]

@@ -165,7 +165,11 @@ pub async fn run(st: AppState) {
             continue;
         };
         if !collector.monitors_installed {
-            match install_monitors(&st, &org, &settings.notify).await {
+            let installed = match notify_handles(&st, &org, &settings.notify).await {
+                Ok(notify) => install_monitors(&st, &org, &notify).await,
+                Err(e) => Err(e),
+            };
+            match installed {
                 Ok(n) => {
                     collector.monitors_installed = true;
                     if n > 0 {
@@ -353,6 +357,9 @@ impl Collector {
             out.push(gauge("observecraft.clickhouse.mutations.pending", pending as f64));
             out.push(gauge("observecraft.clickhouse.mutations.failed", failed as f64));
         }
+        if let Ok(delays) = metric_delays(ch).await {
+            out.push(gauge("observecraft.metrics.arrival_delay_seconds", delays.values().copied().max().unwrap_or(0) as f64));
+        }
         if cluster.is_some() {
             let replication: Result<(u64, u64), _> =
                 q(format!("SELECT toUInt64(max(absolute_delay)), toUInt64(sum(queue_size)) FROM {} WHERE database IN ('otel', 'oc')", from("replicas"))).fetch_one().await;
@@ -406,6 +413,9 @@ impl Collector {
         }
         if let Ok(n) = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM log_metric_outbox").fetch_one(&st.postgres).await {
             out.push(gauge("observecraft.log_metrics.outbox_backlog", n as f64));
+        }
+        if let Ok(lag) = crate::metric_rollups::lag_seconds(&st.postgres).await {
+            out.push(gauge("observecraft.metric_rollups.lag_seconds", lag as f64));
         }
     }
 
@@ -538,6 +548,20 @@ async fn stored_offsets(pg: &sqlx::PgPool) -> Result<Vec<(String, i32, i64)>, sq
     sqlx::query_as("SELECT topic, partition, next_offset FROM log_ingest_partitions WHERE next_offset IS NOT NULL").fetch_all(pg).await
 }
 
+/// How late each org's most delayed metrics are stored, in seconds: per minute, the oldest 5-minute bucket that got samples, and the least
+/// of these over 15 minutes, so one late batch (a daily cloud metric, an Agent back online) isn't a delay. It grows when
+/// a Kafka partition of the Collector's stands still while the others keep the tables fresh.
+async fn metric_delays(ch: &clickhouse::Client) -> Result<HashMap<String, i64>, clickhouse::error::Error> {
+    let rows: Vec<(String, i64)> = ch.query(
+        "SELECT toString(OrgId) AS org, toInt64(min(worst)) FROM (\
+           SELECT OrgId, ArrivalMinute, max(dateDiff('second', Bucket, ArrivalMinute)) AS worst FROM otel.metrics_arrivals \
+           WHERE ArrivalMinute >= now() - INTERVAL 15 MINUTE GROUP BY OrgId, ArrivalMinute) GROUP BY org HAVING count() >= 10",
+    )
+    .fetch_all()
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// Records not yet stored, per topic.
 fn consumer_lag(stored: &[(String, i32, i64)], latest: &HashMap<(String, i32), i64>) -> BTreeMap<String, i64> {
     let mut lag = BTreeMap::new();
@@ -649,6 +673,20 @@ pub fn monitor_seeds(notify: &str) -> Vec<(&'static str, &'static str, Value, St
             3,
         ),
         (
+            "[ObserveCraft] Metrics are stored late",
+            "max:observecraft.metrics.arrival_delay_seconds{*}",
+            threshold("above", 10_800.0, Some(5400.0), 15, false),
+            msg("Some metrics are stored {{value}} seconds after they were sent: hosts look silent and monitors miss them. Kafka keeps them for 48 hours by default, then they are lost. Check the Collector's logs for \"Exporting failed\" and ClickHouse's CPU, then the lag of the oc-collector consumer group."),
+            1,
+        ),
+        (
+            "[ObserveCraft] Metric rollups are falling behind",
+            "max:observecraft.metric_rollups.lag_seconds{*}",
+            threshold("above", 7200.0, Some(1800.0), 15, false),
+            msg("Metrics were last rolled up {{value}} seconds ago. Until it catches up, graphs over long ranges read raw samples (slower), and rollups missing when the raw samples expire are lost: see \"metric rollup failed\" in the server's logs and ClickHouse's CPU."),
+            2,
+        ),
+        (
             "[ObserveCraft] Self-monitoring stopped reporting",
             "max:observecraft.up{*}",
             threshold("below", 0.5, None, 5, true),
@@ -658,12 +696,35 @@ pub fn monitor_seeds(notify: &str) -> Vec<(&'static str, &'static str, Value, St
     ]
 }
 
-/// Creates the recommended monitors the operator's org lacks (by name); returns how many.
+/// Who the recommended monitors notify: `OC_SELF_MONITORING_NOTIFY`, else the instance admins by email, since a full
+/// disk nobody hears about is no better than no monitor.
+async fn notify_handles(st: &AppState, org: &str, configured: &str) -> Result<String, sqlx::Error> {
+    if !configured.trim().is_empty() {
+        return Ok(configured.trim().to_string());
+    }
+    let admins: Vec<String> = sqlx::query_scalar("SELECT '@' || u.email FROM users u JOIN accounts a ON a.id = u.account_id WHERE u.org_id = $1 AND u.status = 'active' AND a.is_instance_admin ORDER BY u.email")
+        .bind(org)
+        .fetch_all(&st.postgres)
+        .await?;
+    Ok(admins.join(" "))
+}
+
+/// Creates the recommended monitors the operator's org lacks (by name), and gives those created without a recipient, and
+/// not edited since, the present ones; returns how many were created.
 async fn install_monitors(st: &AppState, org: &str, notify: &str) -> Result<usize, sqlx::Error> {
     let existing: Vec<String> = sqlx::query_scalar("SELECT name FROM monitors WHERE org_id = $1 AND 'observecraft:self-monitoring' = ANY(tags)").bind(org).fetch_all(&st.postgres).await?;
     let mut created = 0;
     for (name, query, options, message, priority) in monitor_seeds(notify) {
         if existing.iter().any(|e| e == name) {
+            if let Some(text) = message.strip_suffix(notify).filter(|_| !notify.is_empty()) {
+                sqlx::query("UPDATE monitors SET message = $3 WHERE org_id = $1 AND name = $2 AND message = $4 AND modified_at = created_at AND 'observecraft:self-monitoring' = ANY(tags)")
+                    .bind(org)
+                    .bind(name)
+                    .bind(&message)
+                    .bind(text.trim_end())
+                    .execute(&st.postgres)
+                    .await?;
+            }
             continue;
         }
         sqlx::query(
@@ -687,6 +748,46 @@ async fn install_monitors(st: &AppState, org: &str, notify: &str) -> Result<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a configured recipient the instance admins are; monitors created before get it, edited ones don't.
+    #[tokio::test]
+    async fn recommended_monitors_notify_someone() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = &crate::test_support::new_org(st, "self-monitors").await;
+        assert_eq!(notify_handles(st, org, "").await.unwrap(), "");
+        assert_eq!(notify_handles(st, org, " @slack-ops ").await.unwrap(), "@slack-ops");
+        assert!(install_monitors(st, org, "").await.unwrap() > 10);
+        let email = format!("admin-{org}@example.com").to_lowercase();
+        sqlx::query("INSERT INTO users (id, org_id, email, name, status) VALUES (gen_random_uuid(), $1, $2, 'Jane Doe', 'active')").bind(org).bind(&email).execute(&st.postgres).await.unwrap();
+        sqlx::query("UPDATE accounts SET is_instance_admin = true WHERE email = $1").bind(&email).execute(&st.postgres).await.unwrap();
+        sqlx::query("UPDATE monitors SET modified_at = now() + interval '1 second' WHERE org_id = $1 AND name LIKE '%Kafka%'").bind(org).execute(&st.postgres).await.unwrap();
+        let notify = notify_handles(st, org, "").await.unwrap();
+        assert_eq!(notify, format!("@{email}"));
+        assert_eq!(install_monitors(st, org, &notify).await.unwrap(), 0);
+        let silent: Vec<String> = sqlx::query_scalar("SELECT name FROM monitors WHERE org_id = $1 AND message NOT LIKE '%' || $2").bind(org).bind(&notify).fetch_all(&st.postgres).await.unwrap();
+        assert_eq!(silent, ["[ObserveCraft] Kafka is unreachable"]);
+        sqlx::query("UPDATE accounts SET is_instance_admin = false WHERE email = $1").bind(&email).execute(&st.postgres).await.unwrap();
+    }
+
+    /// A partition that stands still makes metrics late minute after minute; one late batch doesn't.
+    #[tokio::test]
+    async fn metrics_stored_late_minute_after_minute_are_a_delay() {
+        let Some(live) = crate::test_support::live_clickhouse().await else { return };
+        let ch = &live.client;
+        let store = |org: String, late: &'static str| async move {
+            let sql = format!("INSERT INTO otel.metrics_arrivals SELECT ?, toStartOfMinute(now()) - INTERVAL number MINUTE AS minute, toStartOfFiveMinutes(minute - INTERVAL {late}) FROM numbers(12)");
+            ch.query(&sql).bind(org).execute().await.unwrap();
+        };
+        let id = format!("{}-{}", std::process::id(), crate::routes::metrics::now_ms());
+        let (once, always) = (format!("late-once-{id}"), format!("late-{id}"));
+        // Only one minute got a day-old point.
+        store(once.clone(), "if(number = 3, 1440, 1) MINUTE").await;
+        store(always.clone(), "600 MINUTE").await;
+        let delays = metric_delays(ch).await.unwrap();
+        assert!(delays[&once] < 900, "{delays:?}");
+        assert!(delays[&always] >= 36_000, "{delays:?}");
+    }
 
     /// A partition not stored yet (`next_offset` NULL) is left out of the lag instead of failing the read of every
     /// offset. Live: skipped unless OC_TEST_POSTGRES_URL and OC_TEST_CLICKHOUSE_URL are set.

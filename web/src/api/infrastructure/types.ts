@@ -29,8 +29,9 @@ export interface HostSummary {
   team: string | null;
   gpu: boolean;
   monitors: MonitorCounts;
-  cpuPct: number;
-  memPct: number;
+  /** Null without a recent point. */
+  cpuPct?: number | null;
+  memPct?: number | null;
   /** APM error spans from this host in range; null when APM isn't enabled. */
   errorSpans: number | null;
 }

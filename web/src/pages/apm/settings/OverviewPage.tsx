@@ -6,12 +6,14 @@ import { ErrorState, Loading } from '../../../components/ui/AsyncState';
 import { big as compact } from './format';
 import { useApmFlow } from './queries';
 
-const WINDOW_MS = 14 * 24 * 3600_000;
+/** A day of spans, looked at again every few minutes: the page reads every span of the window. */
+const WINDOW_MS = 24 * 3600_000;
+const REFRESH_MS = 5 * 60_000;
 
-/** Bars of a span count series, with its peak and first/middle dates. */
+/** Bars of a span count series, with its peak and first/middle times. */
 export function MiniBars({ points, tone }: { points: ApmPoint[]; tone: 'green' | 'purple' | 'pink' }) {
   const max = Math.max(1, ...points.map((p) => p.v));
-  const day = (t: number) => new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const time = (t: number) => new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
   return (
     <div className={`aps-bars aps-bars-${tone}`}>
       <span className="aps-bars-max">{compact(max)}</span>
@@ -22,8 +24,8 @@ export function MiniBars({ points, tone }: { points: ApmPoint[]; tone: 'green' |
       </div>
       {points.length > 1 && (
         <div className="aps-bars-axis">
-          <span>{day(points[0].t)}</span>
-          <span>{day(points[Math.floor(points.length / 2)].t)}</span>
+          <span>{time(points[0].t)}</span>
+          <span>{time(points[Math.floor(points.length / 2)].t)}</span>
         </div>
       )}
     </div>
@@ -39,13 +41,13 @@ function pct(part: number, whole: number): string {
 /** APM → Settings → Overview: how spans go from the tracers to ingestion, processing and indexing. */
 export function ApmSettingsOverviewPage() {
   const [paused, setPaused] = useState(false);
-  // A fixed past-two-weeks window, refreshed every minute unless paused.
+  // A fixed past-day window, refreshed unless paused or in a hidden tab.
   const [anchor, setAnchor] = useState(() => Math.floor(Date.now() / 60_000) * 60_000);
   const range = useMemo(() => ({ from: anchor - WINDOW_MS, to: anchor }), [anchor]);
   const q = useApmFlow(range);
   useEffect(() => {
     if (paused) return;
-    const id = setInterval(() => setAnchor(Math.floor(Date.now() / 60_000) * 60_000), 60_000);
+    const id = setInterval(() => !document.hidden && setAnchor(Math.floor(Date.now() / 60_000) * 60_000), REFRESH_MS);
     return () => clearInterval(id);
   }, [paused]);
   const f = q.data;
@@ -53,7 +55,7 @@ export function ApmSettingsOverviewPage() {
     <div className="settings-pad aps-overview">
       <div className="aps-overview-head">
         <h1>How your application spans flow through APM</h1>
-        <span className="aps-window">PAST 2 WEEKS</span>
+        <span className="aps-window">PAST DAY</span>
       </div>
       {q.isLoading ? (
         <Loading />

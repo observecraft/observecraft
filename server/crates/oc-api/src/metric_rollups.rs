@@ -17,11 +17,13 @@
 //! written, 0 = the install's default), as the samples do.
 //!
 //! Arrival markers in ClickHouse record ingestion time as well as the sample's bucket. Before
-//! advancing rollups, scan settled arrival minutes and re-roll, in place, the closed buckets (and
-//! their hours) late samples landed in; progress never moves back, so a Kafka partition replayed
-//! hours late costs one re-roll of what it delivers. The scan cursor moves only after the re-rolls,
-//! so a crash cannot acknowledge a repair that didn't happen. Markers expire after 30 days; a longer
-//! worker outage requires an explicit rebuild.
+//! advancing rollups, scan settled arrival minutes and queue the closed buckets late samples landed in
+//! (`metric_rollup_repairs`, in the transaction that moves the scan cursor, so a crash cannot acknowledge
+//! a repair that didn't happen). New buckets are rolled up first: repairs, however many, never hold them
+//! back. Then queued buckets (and their hours) are re-rolled in place, up to an hour per query, each run
+//! removed once done, so a failure costs one query and not the whole backlog; a bucket waits
+//! [`REPAIR_SETTLE_SECONDS`] first, so late samples trickling into it cost one re-roll. Progress never
+//! moves back. Markers expire after 30 days; a longer worker outage requires an explicit rebuild.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -36,8 +38,15 @@ pub(crate) const HOUR_MS: i64 = 3_600_000;
 const CHUNK_MS: i64 = HOUR_MS;
 /// Steps per org and tier in one run (12 hours of catch-up a minute).
 const CHUNKS_PER_RUN: usize = 12;
-/// How long a claimed org is held before another server may take it over.
-const CLAIM_SECONDS: f64 = 300.0;
+/// How long a claimed org is held before another server may take it over, renewed before every query: longer than a
+/// query may run, else a second server repeats the work and both time out.
+const CLAIM_SECONDS: f64 = 900.0;
+/// Rollup queries read a whole day's part of the samples: they may take longer than a page's queries, on fewer
+/// threads, leaving the rest of the CPU to people.
+const QUERY_SECONDS: &str = "600";
+const QUERY_THREADS: &str = "4";
+/// How long a late bucket waits for more late samples before it is re-rolled.
+const REPAIR_SETTLE_SECONDS: i64 = 600;
 const MINUTE_MS: i64 = 60_000;
 const ARRIVAL_RETENTION_MS: i64 = 30 * 24 * HOUR_MS;
 // Late samples are re-rolled while their raw samples are surely kept: a day less than the shortest
@@ -147,6 +156,7 @@ pub(crate) fn rollup_sql(tier: Tier) -> [&'static str; 2] {
 /// shard rolls up its own series (series, samples and rollups share the shard).
 pub(crate) async fn roll(ch: &clickhouse::Client, cluster: bool, tier: Tier, from: i64, to: i64) -> Result<(), clickhouse::error::Error> {
     let ch = if cluster { ch.clone().with_setting("parallel_distributed_insert_select", "2").with_setting("insert_distributed_sync", "1") } else { ch.clone() };
+    let ch = ch.with_setting("max_execution_time", QUERY_SECONDS).with_setting("max_threads", QUERY_THREADS);
     for sql in rollup_sql(tier) {
         ch.query(sql).bind(from).bind(to).execute().await?;
     }
@@ -254,12 +264,18 @@ async fn advance(pg: &sqlx::PgPool, org: &str, tier: Tier, from: i64, to: i64) -
 }
 
 /// Seconds between now and the 5-minute progress of the most behind active org.
-async fn lag_seconds(pg: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
+pub(crate) async fn lag_seconds(pg: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
     let (lag,): (i64,) =
         sqlx::query_as("SELECT COALESCE(max(EXTRACT(EPOCH FROM now() - r.done_until)), 0)::bigint FROM metric_rollups r JOIN orgs o ON o.id = r.org_id WHERE r.tier = '5m' AND o.status = 'active'")
             .fetch_one(pg)
             .await?;
     Ok(lag)
+}
+
+/// Keeps a claimed org for another [`CLAIM_SECONDS`].
+async fn hold(pg: &sqlx::PgPool, org: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE metric_rollups SET claimed_until = now() + make_interval(secs => $2) WHERE org_id = $1 AND tier = '5m'").bind(org).bind(CLAIM_SECONDS).execute(pg).await?;
+    Ok(())
 }
 
 async fn release(pg: &sqlx::PgPool, org: &str) -> Result<(), sqlx::Error> {
@@ -287,9 +303,9 @@ fn repair_ranges(buckets: &[i64], frontier: i64, step: i64) -> Vec<(i64, i64)> {
     out
 }
 
-/// Find late samples without scanning the samples themselves. Wait at least two minutes so the
+/// Queues the closed buckets late samples landed in, without scanning the samples themselves. Wait at least two minutes so the
 /// current arrival minute is closed and replicated; the cluster delay check in `run` also applies.
-async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bool, org: &str, now: i64, lateness_ms: i64) -> anyhow::Result<Progress> {
+async fn queue_late(pg: &sqlx::PgPool, ch: &clickhouse::Client, org: &str, now: i64, lateness_ms: i64) -> anyhow::Result<Progress> {
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct Arrival {
         buckets: Vec<u32>,
@@ -329,16 +345,16 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bo
     if stale > 0 {
         tracing::warn!(org = %org, buckets = stale, "late metric samples older than the repair horizon are left out of the rollups");
     }
-    // Re-roll the late buckets where they are (hours after their 5-minute buckets), before the cursor moves: a
-    // failure leaves the arrivals to the next run. Progress doesn't move back, so a partition replayed hours late
-    // re-rolls what it delivers instead of everything since its oldest point.
-    let late: Vec<i64> = buckets.iter().map(|b| i64::from(*b) * 1000).collect();
-    for (tier, frontier) in [(Tier::FiveMinutes, p.five_minutes), (Tier::Hour, p.hour)] {
-        for (from, to) in repair_ranges(&late, frontier, tier.bucket_ms()) {
-            roll(ch, cluster, tier, from, to).await?;
-        }
-    }
+    let late: Vec<f64> = buckets.iter().map(|b| f64::from(*b)).collect();
     let mut tx = pg.begin().await?;
+    sqlx::query(
+        "INSERT INTO metric_rollup_repairs (org_id, bucket) SELECT $1, to_timestamp(b) FROM unnest($2::double precision[]) AS u(b) \
+         ON CONFLICT (org_id, bucket) DO UPDATE SET late_at = clock_timestamp()",
+    )
+    .bind(org)
+    .bind(&late)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE metric_rollups SET arrivals_until = to_timestamp($2::double precision / 1000) WHERE org_id = $1 AND tier = '5m'")
         .bind(org)
         .bind(to)
@@ -348,18 +364,68 @@ async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bo
     Ok(read_progress(pg, org).await?)
 }
 
+/// Re-rolls the org's late buckets queued at least `settle_secs` ago where they are, and the closed hours that hold
+/// them: at most `max_runs` queries' worth, the longest waiting hours first. Each run leaves the queue once done; a
+/// failing one goes to its end, so it can't keep the others waiting. Returns the runs done.
+async fn repair_late(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bool, org: &str, settle_secs: i64, max_runs: usize) -> anyhow::Result<usize> {
+    let mut done = 0;
+    while done < max_runs {
+        // One hour of buckets: the one that waits longest.
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "WITH due AS (SELECT date_trunc('hour', bucket, 'UTC') AS hour FROM metric_rollup_repairs WHERE org_id = $1 AND queued_at <= now() - make_interval(secs => $2) \
+             ORDER BY queued_at, bucket LIMIT 1) \
+             SELECT (extract(epoch FROM r.bucket) * 1000)::bigint, r.late_at::text FROM metric_rollup_repairs r JOIN due d ON r.bucket >= d.hour AND r.bucket < d.hour + interval '1 hour' \
+             WHERE r.org_id = $1 ORDER BY r.bucket",
+        )
+        .bind(org)
+        .bind(settle_secs as f64)
+        .fetch_all(pg)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        hold(pg, org).await?;
+        let p = read_progress(pg, org).await?;
+        let buckets: Vec<i64> = rows.iter().map(|(b, _)| *b).collect();
+        // The hour is read from its 5-minute buckets, so they come first.
+        let rolled = async {
+            for (tier, frontier) in [(Tier::FiveMinutes, p.five_minutes), (Tier::Hour, p.hour)] {
+                for (from, to) in repair_ranges(&buckets, frontier, tier.bucket_ms()) {
+                    roll(ch, cluster, tier, from, to).await?;
+                }
+            }
+            Ok::<_, clickhouse::error::Error>(())
+        }
+        .await;
+        let (sql, failed) = match rolled {
+            // Later samples of a bucket meanwhile (`late_at` moved) keep it queued.
+            Ok(()) => ("DELETE FROM metric_rollup_repairs r USING unnest($2::bigint[], $3::text[]) AS u(b, l) \
+                        WHERE r.org_id = $1 AND r.bucket = to_timestamp(u.b::double precision / 1000) AND r.late_at = u.l::timestamptz", None),
+            Err(e) => ("UPDATE metric_rollup_repairs r SET queued_at = now() FROM unnest($2::bigint[], $3::text[]) AS u(b, l) \
+                        WHERE r.org_id = $1 AND r.bucket = to_timestamp(u.b::double precision / 1000)", Some(e)),
+        };
+        sqlx::query(sql).bind(org).bind(&buckets).bind(rows.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>()).execute(pg).await?;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
+        done += 1;
+    }
+    Ok(done)
+}
+
 /// Rolls up what is due for one claimed org; returns its progress after.
 async fn run_org(st: &AppState, org: &str, now: i64) -> anyhow::Result<Progress> {
     let lateness = st.config.metrics_rollup_lateness_secs * 1000;
     let ch = st.ch(org);
     let cluster = st.tables.cluster.is_some();
-    let mut p = repair_arrivals(&st.postgres, &ch, cluster, org, now, lateness).await?;
+    let mut p = queue_late(&st.postgres, &ch, org, now, lateness).await?;
     for tier in [Tier::FiveMinutes, Tier::Hour] {
         for _ in 0..CHUNKS_PER_RUN {
             let done = if tier == Tier::FiveMinutes { p.five_minutes } else { p.hour };
             let Some((from, to)) = due(tier, done, now, lateness, p.five_minutes) else {
                 break;
             };
+            hold(&st.postgres, org).await?;
             roll(&ch, cluster, tier, from, to).await?;
             if !advance(&st.postgres, org, tier, done, to).await? {
                 // Moved back meanwhile: the next run starts from there.
@@ -371,6 +437,7 @@ async fn run_org(st: &AppState, org: &str, now: i64) -> anyhow::Result<Progress>
             }
         }
     }
+    repair_late(&st.postgres, &ch, cluster, org, REPAIR_SETTLE_SECONDS, CHUNKS_PER_RUN).await?;
     Ok(p)
 }
 
@@ -538,6 +605,50 @@ mod tests {
         assert_eq!((runs[0].0, runs[23].1), (0, 24 * HOUR_MS));
         assert_eq!(repair_ranges(&[2 * HOUR_MS + M5], 3 * HOUR_MS, HOUR_MS), vec![(2 * HOUR_MS, 3 * HOUR_MS)], "a late 5-minute bucket re-rolls its hour");
         assert!(repair_ranges(&[], HOUR_MS, M5).is_empty());
+    }
+
+    /// Queues and repairs at once, without the settling time.
+    async fn repair_arrivals(pg: &sqlx::PgPool, ch: &clickhouse::Client, cluster: bool, org: &str, now: i64, lateness_ms: i64) -> anyhow::Result<Progress> {
+        let p = queue_late(pg, ch, org, now, lateness_ms).await?;
+        repair_late(pg, ch, cluster, org, 0, 100).await?;
+        Ok(p)
+    }
+
+    /// A day replayed by Kafka is repaired hour by hour: a query that fails leaves the hours done before it done, and
+    /// goes behind the others instead of starting everything over.
+    #[tokio::test]
+    async fn a_failing_repair_keeps_what_was_done_and_lets_the_others_pass() {
+        let Some(live) = crate::test_support::live_clickhouse().await else { return };
+        let Ok(url) = std::env::var("OC_TEST_POSTGRES_URL") else { return };
+        let pg = oc_store::postgres(&url, Duration::from_secs(5)).await.expect("postgres");
+        oc_store::migrate_postgres(&pg).await.expect("migrate");
+        let now = crate::routes::metrics::now_ms();
+        let org = format!("repair-queue-{}-{now}", std::process::id());
+        let start = floor(now, HOUR_MS) - 5 * HOUR_MS;
+        sqlx::query("INSERT INTO orgs (id, name) VALUES ($1, $1)").bind(&org).execute(&pg).await.unwrap();
+        seed(&pg, start + 4 * HOUR_MS).await.unwrap();
+        sqlx::query("UPDATE metric_rollups SET done_until = to_timestamp($2::double precision / 1000) WHERE org_id = $1").bind(&org).bind(start + 4 * HOUR_MS).execute(&pg).await.unwrap();
+        let queue = |hour: i64, minutes_ago: i32| {
+            sqlx::query("INSERT INTO metric_rollup_repairs (org_id, bucket, queued_at) VALUES ($1, to_timestamp($2::double precision / 1000), now() - make_interval(mins => $3))")
+                .bind(&org).bind(start + hour * HOUR_MS).bind(minutes_ago)
+        };
+        for (hour, ago) in [(0, 40), (1, 30), (2, 20), (3, 0)] {
+            queue(hour, ago).execute(&pg).await.unwrap();
+        }
+        let waiting = || async {
+            sqlx::query_scalar::<_, i64>("SELECT (extract(epoch FROM bucket) * 1000)::bigint FROM metric_rollup_repairs WHERE org_id = $1 ORDER BY queued_at, bucket").bind(&org).fetch_all(&pg).await.unwrap()
+                .into_iter().map(|b| (b - start) / HOUR_MS).collect::<Vec<i64>>()
+        };
+        let ch = live.client.clone().with_setting("param_oc_org", &org);
+        assert_eq!(repair_late(&pg, &ch, live.cluster(), &org, 600, 1).await.unwrap(), 1);
+        assert_eq!(waiting().await, [1, 2, 3], "one run done, the rest still queued");
+        let broken = ch.clone().with_url("http://127.0.0.1:1");
+        assert!(repair_late(&pg, &broken, live.cluster(), &org, 600, 10).await.is_err());
+        assert_eq!(waiting().await[0], 2, "the failed hour waits behind the others");
+        assert_eq!(repair_late(&pg, &ch, live.cluster(), &org, 600, 10).await.unwrap(), 1, "a bucket queued just now settles first");
+        assert_eq!(repair_late(&pg, &ch, live.cluster(), &org, 0, 10).await.unwrap(), 2);
+        assert!(waiting().await.is_empty());
+        sqlx::query("DELETE FROM orgs WHERE id = $1").bind(&org).execute(&pg).await.unwrap();
     }
 
     /// Replay repairs both tiers automatically, in place; the arrival cursor must not skip unsettled

@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, CalendarClock, FileSearch, ListTree, Network, Pencil, Search, Sigma } from 'lucide-react';
+import { ArrowRight, CalendarClock, FileSearch, Network, Pencil, Search, Sigma } from 'lucide-react';
 import type { EChartsOption } from 'echarts';
 import { catalogStats } from '../../api/metricCatalog/client';
 import { listMetricRules, metricRulesOverview } from '../../api/metricRules/client';
@@ -305,9 +305,6 @@ export function MetricsOverview() {
           </Link>
           <Link className="mo-gen" to="/apm/traces">
             <Network size={20} /> APM
-          </Link>
-          <Link className="mo-gen" to="/process/metrics">
-            <ListTree size={20} /> Processes
           </Link>
           <Link className="mo-gen" to="/event/settings/generate-metrics">
             <CalendarClock size={20} /> Events

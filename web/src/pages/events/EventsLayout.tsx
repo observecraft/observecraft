@@ -5,10 +5,9 @@ import './events.css';
 const TABS = [
   { to: '/event/inbox', label: 'Triage Inbox' },
   { to: '/event/explorer', label: 'All Events' },
-  { to: '/event/summary', label: 'Summary' },
 ];
 
-/** Event Management frame: product title, Triage Inbox / All Events / Summary, Settings. */
+/** Event Management frame: product title, Triage Inbox / All Events, Settings. */
 export function EventsLayout() {
   const { pathname } = useLocation();
   return (

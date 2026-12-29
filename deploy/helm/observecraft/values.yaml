@@ -60,6 +60,8 @@ retention:
   metrics5mDays: 90
   metrics1hDays: 395
   ciDays: 30
+  # -- Days continuous profiles are kept. They are large: a profiled service sends megabytes an hour.
+  profilesDays: 3
   # -- Hours every ingested log stays in the raw table that archives read.
   rawLogsHours: 72
 

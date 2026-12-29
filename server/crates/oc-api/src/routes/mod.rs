@@ -2599,6 +2599,7 @@ mod tests {
             ("../gitlab/api.rs", include_str!("../gitlab/api.rs")),
             ("../gitlab/crawler.rs", include_str!("../gitlab/crawler.rs")),
             ("../gitlab/fixtures.rs", include_str!("../gitlab/fixtures.rs")),
+            ("../gitlab/lockfiles.rs", include_str!("../gitlab/lockfiles.rs")),
             ("../gitlab/otlp.rs", include_str!("../gitlab/otlp.rs")),
             ("../gitlab/security.rs", include_str!("../gitlab/security.rs")),
             ("../gitlab_audit/mod.rs", include_str!("../gitlab_audit/mod.rs")),

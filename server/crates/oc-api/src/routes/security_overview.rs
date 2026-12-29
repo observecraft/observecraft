@@ -15,7 +15,8 @@ use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::code_security::{self, CsFilter, FindingFilter};
+use super::code_security;
+use super::code_security_model::is_support_file;
 use super::logs::TimeRange;
 use super::security_siem::pack_statuses;
 use super::security_signals::signals_in;
@@ -99,7 +100,7 @@ pub async fn overview(State(st): State<AppState>, ctx: AuthContext, access: LogA
                 .await
                 .map_err(ApiError::from)
         },
-        async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM datadog_hosts WHERE org_id = $1").bind(&org).fetch_one(pg).await.map_err(ApiError::from) },
+        async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM datadog_hosts WHERE org_id = $1 AND updated_at > now() - INTERVAL '1 day'").bind(&org).fetch_one(pg).await.map_err(ApiError::from) },
         pack_statuses(&st, &org, &access, now),
         signals_in(&st, &org, TimeRange { from: now - 7 * DAY, to: now }),
         code_security::library_vulnerabilities(&st, &org),
@@ -243,11 +244,20 @@ pub fn tagging_inbox_item(misconfigs: &[super::cloud_security::MisconfigFinding]
     })
 }
 
+/// Namespaces the cluster's provider runs, whose workloads its users can't change.
+fn is_system_namespace(namespace: &str) -> bool {
+    matches!(namespace, "kube-system" | "kube-public" | "kube-node-lease" | "gatekeeper-system" | "calico-system" | "tigera-operator" | "gmp-system" | "gmp-public") || namespace.starts_with("gke-managed-")
+}
+
 pub async fn inbox_findings(st: &AppState, org: &str) -> Result<Vec<InboxFinding>, ApiError> {
     let severe = vec!["critical".to_string(), "high".to_string()];
-    let findings = |kind: &str| {
-        let filter = FindingFilter { kind: kind.into(), filter: CsFilter { severity: if kind == "secret" { vec![] } else { severe.clone() }, limit: 5000, ..Default::default() } };
-        async move { Ok::<_, ApiError>(code_security::list_findings(State(st.clone()), OrgId(org.to_string()), Json(filter)).await?.0.findings) }
+    // All of them (a list's page is capped), without those of tests, examples and documentation: nothing there runs.
+    let findings = |kind: &'static str| {
+        let severe = &severe;
+        async move {
+            let found = code_security::static_findings(st, org, Some(kind), false).await?;
+            Ok::<_, ApiError>(found.into_iter().filter(|f| f.status == "open" && (kind == "secret" || severe.contains(&f.severity)) && !is_support_file(&f.file)).collect::<Vec<_>>())
+        }
     };
     // Every source at once; Cloud Security's vulnerabilities only critical and high on running resources, per advisory.
     let (kev, vulns, sast, secrets, iac, (misconfigs, _), infra) = tokio::try_join!(
@@ -312,7 +322,7 @@ pub async fn inbox_findings(st: &AppState, org: &str) -> Result<Vec<InboxFinding
     }
     // Cloud Security: critical and high misconfigurations, and vulnerabilities of running hosts and images.
     out.extend(tagging_inbox_item(&misconfigs));
-    for m in misconfigs.into_iter().filter(|m| m.status == "open" && matches!(m.severity.as_str(), "critical" | "high")) {
+    for m in misconfigs.into_iter().filter(|m| m.status == "open" && !m.namespace.as_deref().is_some_and(is_system_namespace) && matches!(m.severity.as_str(), "critical" | "high")) {
         out.push(InboxFinding {
             key: m.key,
             title: m.rule_name,
@@ -381,6 +391,11 @@ mod tests {
             provenance: None,
         };
         NonCompliantResource { resource, policies: vec![PolicyGaps { policy_id: "p".into(), policy_name: "Owners".into(), gaps: vec![TagGap { key: "team".into(), value: None }] }] }
+    }
+
+    #[test]
+    fn a_providers_namespaces_are_told_apart() {
+        assert!(is_system_namespace("kube-system") && is_system_namespace("gke-managed-cim") && !is_system_namespace("payments"));
     }
 
     #[test]

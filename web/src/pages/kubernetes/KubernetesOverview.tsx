@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Box, ChevronDown, ChevronUp, Filter, type LucideIcon } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { searchKubernetes, type KubeKind } from '../../api/kubernetes/client';
 import { BrandLogo } from '../../components/brand/BrandLogo';
 import { KubernetesIcon } from '../../components/brand/KubernetesIcon';
@@ -154,7 +154,9 @@ function OverviewBody() {
                     <div className="ox-glance-mid">—</div>
                   </div>
                 </div>
-                <p className="muted small">Costs need cloud billing data, which ObserveCraft doesn't collect yet.</p>
+                <p className="muted small">
+                  Not broken down by workload. Bills are in <Link to="/cloud-cost">Cloud Cost</Link>, idle requests in <Link to="/kubernetes/autoscaling">Autoscaling</Link>.
+                </p>
               </section>
               <section className="ox-glance-card">
                 <h3>

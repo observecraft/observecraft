@@ -657,12 +657,12 @@ pub async fn search(State(st): State<AppState>, auth: AuthContext, Json(req): Js
     let versions = st
         .ch(org)
         .query(
-            "SELECT ServiceName AS service, ResourceAttributes['deployment.environment'] AS env, ResourceAttributes['service.version'] AS version, \
-             toInt64(toUnixTimestamp64Milli(min(Timestamp))) AS first_seen \
-             FROM otel.otel_traces WHERE OrgId = {oc_org:String} AND Timestamp >= fromUnixTimestamp64Milli(?) AND Timestamp <= fromUnixTimestamp64Milli(?) \
-             AND SpanKind IN ('Server', 'Consumer') AND version != '' GROUP BY service, env, version LIMIT ?",
+            "SELECT toString(ServiceName) AS service, toString(Env) AS env, Version AS version, toInt64(toUnixTimestamp64Milli(min(FirstSeen))) AS first_seen \
+             FROM otel.service_versions WHERE OrgId = {oc_org:String} AND Hour >= toStartOfHour(fromUnixTimestamp64Milli(?)) AND Hour <= fromUnixTimestamp64Milli(?) \
+             AND Version != '' GROUP BY service, env, version HAVING first_seen <= ? LIMIT ?",
         )
         .bind(from)
+        .bind(to)
         .bind(to)
         .bind(MAX_ROWS)
         .fetch_all::<VersionRow>();

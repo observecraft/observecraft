@@ -41,15 +41,35 @@ function timeseries(series: MetricSeries[], opts: { stack?: boolean; area?: bool
 
 function Charts({ m }: { m: HostMetrics }) {
   // CPU: idle drawn on top so the busy portion reads from the bottom, as in the reference.
-  const cpu = useMemo(() => timeseries([...m.cpu.filter((s) => !s.name.includes('idle')), ...m.cpu.filter((s) => s.name.includes('idle'))], { stack: true, area: true, max: 100, yName: 'Percent', colors: ['#7b5cf0', '#3d7fe0', '#c8b6ff', '#f2a93b', '#a9cdf5'] }), [m]);
+  const cpu = useMemo(
+    () =>
+      timeseries([...m.cpu.filter((s) => !s.name.includes('idle')), ...m.cpu.filter((s) => s.name.includes('idle'))], {
+        stack: true,
+        area: true,
+        max: 100,
+        yName: 'Percent',
+        colors: ['#7b5cf0', '#3d7fe0', '#c8b6ff', '#f2a93b', '#a9cdf5'],
+      }),
+    [m],
+  );
   const load = useMemo(() => timeseries(m.load, { colors: ['#3d7fe0', '#5b3bd6', '#f2c12e'] }), [m]);
   const mem = useMemo(() => {
     const [usable, total] = m.memory;
-    return timeseries([usable, { name: total.name, points: total.points.map(([t, v], i) => [t, Math.max(0, v - (usable.points[i]?.[1] ?? 0))] as [number, number]) }], { stack: true, area: true, yName: 'Gibibytes', colors: ['#a9cdf5', '#3d7fe0'] });
+    return timeseries([usable, { name: total.name, points: total.points.map(([t, v], i) => [t, Math.max(0, v - (usable.points[i]?.[1] ?? 0))] as [number, number]) }], {
+      stack: true,
+      area: true,
+      yName: 'Gibibytes',
+      colors: ['#a9cdf5', '#3d7fe0'],
+    });
   }, [m]);
   const treemap = useMemo<EChartsOption>(
     () => ({
-      tooltip: { formatter: (p: unknown) => { const x = p as { name: string; value: number }; return `${x.name}: ${x.value}%`; } },
+      tooltip: {
+        formatter: (p: unknown) => {
+          const x = p as { name: string; value: number };
+          return `${x.name}: ${x.value}%`;
+        },
+      },
       series: [
         {
           type: 'treemap',
@@ -59,7 +79,14 @@ function Charts({ m }: { m: HostMetrics }) {
           width: '100%',
           height: '100%',
           itemStyle: { borderColor: token('--bg'), borderWidth: 2, gapWidth: 2 },
-          label: { show: true, formatter: (p: unknown) => { const x = p as { name: string; value: number }; return x.value > 10 ? `{n|${x.name}}\n{v|${x.value}}` : ''; }, rich: { n: { fontSize: 22, color: '#fff' }, v: { fontSize: 40, fontWeight: 700, color: '#1c2333' } } },
+          label: {
+            show: true,
+            formatter: (p: unknown) => {
+              const x = p as { name: string; value: number };
+              return x.value > 10 ? `{n|${x.name}}\n{v|${x.value}}` : '';
+            },
+            rich: { n: { fontSize: 22, color: '#fff' }, v: { fontSize: 40, fontWeight: 700, color: '#1c2333' } },
+          },
           data: m.processMemory.map((p, i) => ({ ...p, itemStyle: { color: ['#13c2e8', '#e39ae8', '#ffd60a', '#2ec4a6', '#f07e95', '#c8ccd6'][i % 6] } })),
         },
       ],
@@ -116,8 +143,8 @@ export function MetricsSection({ host }: { host: HostDetail }) {
       extra={
         <>
           <span className="hm-stats">
-            <span>CPU Usage</span> <strong>{host.cpuPct}%</strong>
-            <span>Memory Usage</span> <strong>{host.memPct}%</strong>
+            <span>CPU Usage</span> <strong>{host.cpuPct == null ? 'No data' : `${host.cpuPct}%`}</strong>
+            <span>Memory Usage</span> <strong>{host.memPct == null ? 'No data' : `${host.memPct}%`}</strong>
             <span>NTP Offset</span> <strong>{host.ntpOffsetMs}ms</strong>
             <span>System Uptime</span> <strong>{fmtUptime(host.uptimeSec)}</strong>
           </span>

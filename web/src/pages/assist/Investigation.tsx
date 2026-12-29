@@ -16,6 +16,7 @@ import { useProfile } from '../settings/queries';
 import { duration, ProductHeader, RunView, StatusBadge, VerdictBadge } from './RunView';
 import { useInvestigationMonitors, useRunReport, useRuns, useRunSettings, useSetMonitorAuto, useStartRun } from './runsQueries';
 import './assist.css';
+import { alertName } from '../monitors/alertName';
 
 const TABS = [
   { to: '/assist/investigations', label: 'List', end: true },
@@ -77,7 +78,7 @@ function GetStarted({ monitors }: { monitors: InvestigationMonitor[] }) {
         {alerts.slice(0, 4).map(({ m, a }) => (
           <div key={`${m.id}-${a.at}`} className="ai-alert-row">
             <span className="ai-alert-dot" />
-            <span className="ellipsis">{m.name}</span>
+            <span className="ellipsis">{alertName(m.name, a.group)}</span>
             <span className="muted">
               {a.group} · {timeAgo(a.at)}
             </span>

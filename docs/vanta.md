@@ -59,9 +59,14 @@ Open vulnerabilities only (muted and resolved ones aren't sent, so Vanta closes 
 - **Components**: hosts (`HOST`) and container images (`CONTAINER_REPOSITORY_IMAGE`) from Cloud Security; services
   (`OTHER`) and repositories (`CODE_REPOSITORY`) that use a vulnerable library, from Code Security. Each is sent once,
   with when it was last seen.
-- **Vulnerabilities**: one per component that has it: the package and version, Vanta's severity (the CVSS score when the
-  advisory has one, else the lower bound of its severity: critical 9, high 7, medium 4, low 0.1), the CVE when there is
+- **Vulnerabilities**: one per component that has it: the package and version, Vanta's severity (the CVSS score
+  within its severity's band, else the band's lower bound: critical 9, high 7, medium 4, low 0.1), the CVE when there is
   one (else the advisory id names it), the advisory's title, whether a fixed version exists and the version to upgrade to.
+
+Debian and Ubuntu rate the vulnerabilities of their own packages, knowing how they build and use them. That rating
+decides the severity: a CVE that Debian calls unimportant is low, whatever NVD scores it. `cvss3Score` stays as
+published, and the description says who rated it when the two disagree. One CVE is one vulnerability per package, however
+many databases (GHSA, PYSEC, DSA, USN, …) list it.
 
 ### Which vulnerabilities are sent
 
@@ -71,7 +76,13 @@ Only what runs, whatever the scope:
 - **Images** a container of such a host runs. An image only left in a node's cache (an old build) isn't sent; one that
   runs on any host in scope is, even if other hosts only cache it.
 - **Services** in a production environment (`prod`, `production`, `prd`, `live`), or that report none.
-- No **development dependencies**, and nothing GitLab no longer finds in the repository.
+- Not those of a **kernel that doesn't run**: a container image's kernel headers, or a host's generic `linux` source
+  when its signed kernel is a cloud's (`linux-signed-azure`).
+- No **development dependencies**, and nothing GitLab no longer finds in the repository. GitLab doesn't say which
+  dependencies are for development: ObserveCraft reads the lockfile on the default branch (`package-lock.json`,
+  `pnpm-lock.yaml`, `uv.lock`, `poetry.lock`; the token needs `read_repository` or `read_api`) and counts what the
+  runtime dependencies don't reach, and the lockfiles of tests, examples and documentation. Another kind of file marks
+  nothing.
 
 The scope, saved with the connection (`scope` of `PUT /api/v1/integrations/vanta`; `POST …/vanta/preview` counts one),
 narrows it further:
@@ -81,6 +92,9 @@ narrows it further:
 - `repositories`: the repositories to send, each with its release `branch`. Results of another branch aren't sent, so a
   branch that isn't scanned sends nothing (the page says so): GitLab's import only covers a project's default branch.
   None means every repository.
+
+- `onlyFixable` (off by default): only vulnerabilities a fixed version exists for. The others are then missing from
+  Vanta without a trace there: say so in the audit.
 
 The scope doesn't apply to security findings, monitors or the other types.
 

@@ -26,18 +26,24 @@ fn rfc3339(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Vanta's severity (0–10, a tenth): the CVSS score when the advisory has one, else the label's lower bound.
+/// Vanta's severity (0–10, a tenth): the CVSS score within the severity's band, else the band's lower bound. The two
+/// disagree where a distribution rates a vulnerability itself (Debian's "unimportant" that NVD scores 9.8).
 pub fn severity_score(severity: &str, score: Option<f64>) -> f64 {
-    if let Some(s) = score {
-        return (s.clamp(0.0, 10.0) * 10.0).round() / 10.0;
-    }
-    match severity {
-        "critical" => 9.0,
-        "high" => 7.0,
-        "medium" => 4.0,
-        "low" => 0.1,
-        _ => 0.0,
-    }
+    let (low, high) = match severity {
+        "critical" => (9.0, 10.0),
+        "high" => (7.0, 8.9),
+        "medium" => (4.0, 6.9),
+        "low" => (0.1, 3.9),
+        _ => (0.0, 10.0),
+    };
+    score.map_or(low, |s| (s.clamp(low, high) * 10.0).round() / 10.0)
+}
+
+/// Who rated a vulnerability other than its CVSS score, for the auditor who sees both.
+fn rating_note(advisory: &str, severity: &str, score: Option<f64>) -> Option<String> {
+    let who = [("DEBIAN-", "Debian"), ("UBUNTU-", "Ubuntu")].iter().find(|(p, _)| advisory.starts_with(p))?.1;
+    let score = score.filter(|s| severity_score(severity, Some(*s)) != (s * 10.0).round() / 10.0)?;
+    Some(format!("{who} rates it {severity} in its package (CVSS {score:.1})."))
 }
 
 /// A vulnerability as Vanta's `package_vulnerability` of the component `component`.
@@ -100,16 +106,17 @@ pub fn evidence(infra: &[InfraVulnerability], libraries: &[LibraryVulnerability]
         }
     };
     let mut vulnerabilities: Vec<(f64, Value)> = Vec::new();
-    for v in infra.iter().filter(|v| v.status == "open") {
+    for v in infra.iter().filter(|v| v.status == "open" && scope.fix(v.fixed.as_deref())) {
         let (id, target, description) = match v.resource_kind.as_str() {
             "host" => (format!("host:{}", v.resource_id), "HOST", format!("Host {} ({}, env {})", v.resource_name, v.os, v.env)),
             kind => (format!("{kind}:{}", v.resource_id), "CONTAINER_REPOSITORY_IMAGE", format!("Container image {}", v.resource_name)),
         };
         seen(&id, &|| component(&id, &infra_url, &v.resource_name, description.clone(), target, v.last_seen), v.last_seen, &mut order);
         let severity = severity_score(&v.severity, v.score);
-        vulnerabilities.push((severity, package_vulnerability(v.key.clone(), &infra_url, &v.advisory_id, v.cve.as_deref(), &v.title, &v.package, &v.version, v.fixed.as_deref(), severity, v.score, &id)));
+        let title = rating_note(&v.advisory_id, &v.severity, v.score).map_or_else(|| v.title.clone(), |note| format!("{} {note}", if v.title.ends_with(['.', '…']) { v.title.clone() } else { format!("{}.", v.title) }));
+        vulnerabilities.push((severity, package_vulnerability(v.key.clone(), &infra_url, &v.advisory_id, v.cve.as_deref(), &title, &v.package, &v.version, v.fixed.as_deref(), severity, v.score, &id)));
     }
-    for v in libraries.iter().filter(|v| v.status == "open") {
+    for v in libraries.iter().filter(|v| v.status == "open" && scope.fix(v.fixed.as_deref())) {
         let severity = severity_score(&v.severity, v.score);
         let mut targets: Vec<(String, String, String, &str, i64)> = Vec::new();
         for o in v.occurrences.iter().filter(|o| scope.occurrence(o)) {
@@ -217,14 +224,36 @@ mod tests {
     }
 
     #[test]
-    fn severities_use_the_cvss_score_else_the_label() {
-        assert_eq!(severity_score("high", Some(9.84)), 9.8);
+    fn severities_use_the_cvss_score_within_the_labels_band() {
+        assert_eq!(severity_score("critical", Some(9.84)), 9.8);
+        assert_eq!(severity_score("low", Some(9.8)), 3.9, "the distribution's rating wins");
+        assert_eq!(severity_score("high", Some(5.5)), 7.0);
+        assert_eq!(severity_score("unknown", Some(5.5)), 5.5);
         assert_eq!(severity_score("critical", None), 9.0);
         assert_eq!(severity_score("high", None), 7.0);
         assert_eq!(severity_score("medium", None), 4.0);
         assert_eq!(severity_score("low", None), 0.1);
         assert_eq!(severity_score("unknown", None), 0.0);
-        assert_eq!(severity_score("low", Some(12.0)), 10.0);
+        assert_eq!(severity_score("critical", Some(12.0)), 10.0);
+    }
+
+    #[test]
+    fn a_distributions_rating_is_told_beside_the_score() {
+        let mut v = infra("k", "low", Some(9.8), ("h1", "i-0a1b2c3d4e5f60001", "host"), "open");
+        v.advisory_id = "DEBIAN-CVE-2026-1001".into();
+        let e = evidence(&[v], &[], &VantaScope::default(), UI);
+        assert_eq!((e.vulnerabilities[0]["severity"].as_f64(), e.vulnerabilities[0]["cvss3Score"].as_f64()), (Some(3.9), Some(9.8)));
+        assert_eq!(e.vulnerabilities[0]["description"], "Heap overflow in libexample. Debian rates it low in its package (CVSS 9.8).");
+    }
+
+    #[test]
+    fn only_fixable_ones_are_sent_when_asked() {
+        let mut unfixed = infra("k", "high", None, ("h1", "i-0a1b2c3d4e5f60001", "host"), "open");
+        unfixed.fixed = None;
+        let libs = [library("open", None, vec![occurrence("checkout-api", "")]), library("open", Some("4.17.21"), vec![occurrence("billing", "")])];
+        assert_eq!(evidence(&[unfixed.clone()], &libs, &VantaScope::default(), UI).vulnerabilities.len(), 3);
+        let e = evidence(&[unfixed], &libs, &VantaScope { only_fixable: true, ..Default::default() }, UI);
+        assert_eq!(e.components.iter().map(|c| c["uniqueId"].as_str().unwrap()).collect::<Vec<_>>(), ["service:billing"]);
     }
 
     #[test]
@@ -295,7 +324,7 @@ mod tests {
         let staging = Occurrence { env: "staging".into(), ..occurrence("billing", "") };
         let lib = library("open", None, vec![develop.clone(), staging.clone(), occurrence("checkout-api", ""), occurrence("", "example-org/shop")]);
         let release = |r: &str| super::scope::VantaRepository { repository: r.into(), branch: "main".into() };
-        let scope = VantaScope { hosts: vec![], repositories: vec![release("example-org/storefront"), release("example-org/shop")] };
+        let scope = VantaScope { repositories: vec![release("example-org/storefront"), release("example-org/shop")], ..Default::default() };
         let e = evidence(&[], &[lib], &scope, UI);
         assert_eq!(e.components.iter().map(|c| c["uniqueId"].as_str().unwrap()).collect::<Vec<_>>(), ["service:checkout-api", "repository:example-org/shop"]);
         assert_eq!(e.vulnerabilities.len(), 2);

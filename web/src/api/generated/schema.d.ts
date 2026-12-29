@@ -18062,8 +18062,11 @@ export interface components {
             apps: string[];
             cloud: components["schemas"]["Cloud"];
             collectors: components["schemas"]["CollectorKind"][];
-            /** Format: double */
-            cpuPct: number;
+            /**
+             * Format: double
+             * @description Null without a point in the last 5 minutes of the range: no data isn't an idle host.
+             */
+            cpuPct?: number | null;
             distro?: string | null;
             env?: string | null;
             /**
@@ -18073,7 +18076,7 @@ export interface components {
             errorSpans?: number | null;
             gpu: boolean;
             /** Format: double */
-            memPct: number;
+            memPct?: number | null;
             monitors: components["schemas"]["HostMonitorCounts"];
             name: string;
             os: components["schemas"]["HostOs"];
@@ -26896,6 +26899,11 @@ export interface components {
              * @default []
              */
             hosts: string[];
+            /**
+             * @description Leave out the vulnerabilities no version fixes yet.
+             * @default false
+             */
+            onlyFixable: boolean;
             /**
              * @description The repositories whose libraries are sent; none: every repository.
              * @default []

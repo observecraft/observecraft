@@ -107,6 +107,11 @@
           "minimum": 1,
           "maximum": 3650
         },
+        "profilesDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650
+        },
         "ciDays": {
           "type": "integer",
           "minimum": 1,

@@ -7,7 +7,6 @@ const TABS = [
   { to: '/apm', label: 'Service', match: (p: string) => p === '/apm' || p.startsWith('/apm/services') },
   { to: '/apm/traces', label: 'Traces', match: (p: string) => p.startsWith('/apm/traces') },
   { to: '/apm/profiles', label: 'Profiles', match: (p: string) => p.startsWith('/apm/profiles') },
-  { to: '/apm/debugger', label: 'Debugger', match: (p: string) => p.startsWith('/apm/debugger') },
 ];
 
 /** APM product frame: its own time range (past hour by default) and product tabs. */

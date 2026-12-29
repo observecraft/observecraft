@@ -15,10 +15,7 @@ const TABS: Record<Product, { label: string; to: string; isNew?: boolean; end?: 
     { label: 'Live Rollouts', to: '/kubernetes/rollouts', isNew: true },
   ],
   ecs: [{ label: 'Explorer', to: '/orchestration/explorer?resource=ecs_tasks' }],
-  processes: [
-    { label: 'Explorer', to: '/process' },
-    { label: 'Manage Metrics', to: '/process/metrics' },
-  ],
+  processes: [{ label: 'Explorer', to: '/process' }],
 };
 
 const NAMES: Record<Product, string> = { kubernetes: 'Kubernetes', ecs: 'ECS', processes: 'Processes' };

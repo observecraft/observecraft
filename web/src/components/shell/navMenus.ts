@@ -648,3 +648,70 @@ export const QUICK_CREATE: MenuLink[] = [
   { label: 'New Log Pipeline', to: '/logs/pipelines' },
   { label: 'Invite Users', to: '/organization-settings/users' },
 ];
+
+/** Menu destinations with no page yet: neither the sidebar nor the page search offers them (`scripts/nav-built.test.mjs`). */
+export const UNBUILT: string[] = [
+  '/on-call/pages',
+  '/on-call/pages?new=1',
+  '/on-call/settings',
+  '/work',
+  '/automation/forms',
+  '/usm',
+  '/devices',
+  '/devices/geomap',
+  '/devices/topology',
+  '/devices/netflow',
+  '/devices/settings',
+  '/network-path',
+  '/storage-management',
+  '/end-user-devices',
+  '/cloud-cost/data-history',
+  '/cloud-cost/onboarding',
+  '/cloud-cost/reports',
+  '/cloud-cost/automations',
+  '/cloud-cost/tag-pipelines',
+  '/cloud-cost/allocation-rules',
+  '/apm/debugger',
+  '/apm/debugger/configuration',
+  '/apm/dynamic-instrumentation',
+  '/journeys',
+  '/rum/generate-metrics',
+  '/product-analytics/experiments',
+  '/ci/code-coverage',
+  '/delivery/ai-impact',
+  '/data-obs',
+  '/data-obs/catalog',
+  '/data-obs/settings',
+  '/data-obs/monitors',
+  '/data-obs/queries',
+  '/data-obs/lineage',
+  '/data-obs/ci-cd',
+  '/llm/experiments',
+  '/llm/gateway',
+  '/gpu-monitoring/capacity',
+  '/gpu-monitoring/training',
+  '/gpu-monitoring/inference',
+  '/llm/agent-console',
+  '/observability-pipelines',
+  '/observability-pipelines/packs',
+  '/observability-pipelines/new',
+  '/integrations/source-code',
+  '/integrations/ide',
+];
+const isBuilt = (to: string) => !UNBUILT.includes(to);
+
+/** A sidebar item with only the links that open a page; its own link moves to the first of them when its page isn't built. */
+export function builtItem(item: NavItem): NavItem | null {
+  const menu = (item.menu ?? []).flatMap((g): MenuGroup[] => {
+    const columns = g.columns.map((c) => c.filter((l) => isBuilt(l.to)));
+    const to = g.to && isBuilt(g.to) ? g.to : undefined;
+    return to || columns.some((c) => c.length) ? [{ ...g, to, columns }] : [];
+  });
+  const to = isBuilt(item.to) ? item.to : menu.flatMap((g) => [g.to, ...g.columns.flat().map((l) => l.to)]).find((t) => t !== undefined);
+  return to ? { ...item, to, ...(item.menu && { menu }) } : null;
+}
+const builtItems = (items: NavItem[]) => items.map(builtItem).filter((i) => i !== null);
+
+/** What the app shows of the menus above. */
+export const SIDEBAR_SECTIONS: NavItem[][] = NAV_SECTIONS.map(builtItems);
+export const SIDEBAR_FOOTER: NavItem[] = builtItems(NAV_FOOTER);

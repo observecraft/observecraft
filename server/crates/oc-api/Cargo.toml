@@ -93,6 +93,7 @@ serde_bytes = "0.11"
 serde_json.workspace = true
 # Developer Portal: entity definition documents imported as YAML.
 serde_yaml_ng = "0.10"
+toml = "0.9"
 sha1 = "0.11"
 sha2 = "0.11"
 sqlx.workspace = true

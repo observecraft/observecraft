@@ -34,6 +34,12 @@ test('every storage exporter preserves Kafka ownership until export, with unlimi
   }
 });
 
+test('a big insert on a busy ClickHouse ends before its exporter gives up and sends it again', () => {
+  for (const [name, exporter] of Object.entries(config.exporters)) {
+    if (name.startsWith('clickhouse')) assert.ok(parseInt(exporter.timeout, 10) >= 60, `${name}: ${exporter.timeout}`);
+  }
+});
+
 test('Vector acknowledges durable log sinks after delivery and keeps live tail best effort', () => {
   assert.equal(vector.sinks.clickhouse.table, 'logs_raw_dedup', 'raw/archive reads must use replay-safe storage');
   for (const name of ['clickhouse', 'indexer']) {

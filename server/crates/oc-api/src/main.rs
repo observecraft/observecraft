@@ -148,6 +148,9 @@ async fn main() -> anyhow::Result<()> {
     routes::auth::bootstrap_admin(&state)
         .await
         .context("bootstrap admin")?;
+    routes::auth::retire_seeded_admin(&state)
+        .await
+        .context("retire the seeded admin")?;
     routes::ingest_keys::ensure_demo_key(&state)
         .await
         .context("demo ingest key")?;
@@ -218,6 +221,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(org_limits::background(posture::run(state.clone())));
     tokio::spawn(org_limits::background(routes::workflows::run_executor(state.clone())));
     tokio::spawn(org_limits::background(metric_rollups::run(state.clone())));
+    if cfg.run_migrations {
+        tokio::spawn(follow_span_retention(state.clone()));
+    }
     // ObserveCraft measuring itself into the operator's org; recommended monitors; the heartbeat.
     tokio::spawn(org_limits::background(self_monitoring::run(state.clone())));
     // The cloud integrations' crawlers publish to Kafka (docs/adr/0004), so they need it.
@@ -356,23 +362,15 @@ async fn migrate(
     oc_store::migrate_clickhouse(ch_cfg, cfg.clickhouse_drop_legacy)
         .await
         .context("clickhouse migrations")?;
-    let r = cfg.retention;
-    oc_store::apply_retention(
-        ch_cfg,
-        oc_store::RetentionDays {
-            traces: r.traces_days,
-            traces_max: r.traces_max_days,
-            metrics: r.metrics_days,
-            metrics_5m: r.metrics_5m_days,
-            metrics_1h: r.metrics_1h_days,
-            ci: r.ci_days,
-            raw_logs_hours: r.raw_logs_hours,
-            metrics_cold_after_days: r.metrics_cold_after_days,
-        },
-    )
-    .await
-    .context("retention")?;
     oc_store::migrate_postgres(postgres).await?;
+    let longest_spans = longest_span_retention(postgres, cfg).await?;
+    oc_store::apply_retention(ch_cfg, retention_days(cfg, longest_spans)).await.context("retention")?;
+    // A ClickHouse user that may not drop system tables keeps them: not a reason not to start.
+    match oc_store::drop_renamed_system_logs(ch_cfg).await {
+        Ok(dropped) if dropped.is_empty() => {}
+        Ok(dropped) => tracing::info!(tables = ?dropped, "dropped system logs ClickHouse had set aside"),
+        Err(e) => tracing::warn!(error = format!("{e:#}"), "dropping the system logs ClickHouse set aside failed"),
+    }
     routes::dashboards::install_seeds(postgres, &cfg.dev_org, &cfg.dev_user)
         .await
         .context("install built-in dashboards")?;
@@ -395,6 +393,52 @@ async fn migrate(
             .context("install demo data")?;
     }
     Ok(())
+}
+
+fn retention_days(cfg: &Config, longest_spans: u32) -> oc_store::RetentionDays {
+    let r = cfg.retention;
+    oc_store::RetentionDays {
+        traces: r.traces_days,
+        traces_max: longest_spans,
+        metrics: r.metrics_days,
+        metrics_5m: r.metrics_5m_days,
+        metrics_1h: r.metrics_1h_days,
+        ci: r.ci_days,
+        profiles: r.profiles_days,
+        raw_logs_hours: r.raw_logs_hours,
+        metrics_cold_after_days: r.metrics_cold_after_days,
+    }
+}
+
+/// The longest span retention an org has (the install's default without a choice): the trace-id lookup is of no use
+/// after the spans.
+async fn longest_span_retention(postgres: &sqlx::PgPool, cfg: &Config) -> Result<u32, sqlx::Error> {
+    let chosen: Option<i32> = sqlx::query_scalar("SELECT max(span_retention_days) FROM org_data_settings").fetch_one(postgres).await?;
+    Ok(cfg.retention.traces_days.max(chosen.unwrap_or(0).max(0) as u32))
+}
+
+/// Keeps the trace-id lookup as long as the longest span retention, which orgs change at runtime. Hourly is enough: spans
+/// already stored keep the retention they were written with, a day or more.
+async fn follow_span_retention(state: AppState) {
+    let mut applied: Option<u32> = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        match longest_span_retention(&state.postgres, &state.config).await {
+            Ok(days) if applied == Some(days) => {}
+            Ok(days) => {
+                // The first pass only takes note: startup applied it.
+                if applied.is_some() {
+                    if let Err(e) = oc_store::apply_retention(&state.tables, retention_days(&state.config, days)).await {
+                        tracing::warn!(error = format!("{e:#}"), "applying the longest span retention failed");
+                        continue;
+                    }
+                }
+                applied = Some(days);
+            }
+            Err(e) => tracing::warn!(error = %e, "reading the longest span retention failed"),
+        }
+    }
 }
 
 async fn shutdown() {

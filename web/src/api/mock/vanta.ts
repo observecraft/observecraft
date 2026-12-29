@@ -146,7 +146,10 @@ export function previewVanta(scope: Scope): Promise<Preview> {
     return { repository, branches: [branch], vulnerabilities: sent ? vulnerabilities : 0 };
   });
   const images = hosts.reduce((n, h) => n + h.running, 0);
-  const vulnerabilities = sum(hosts) + sum(repositories);
+  // Two thirds of the mock org's have a fix.
+  const fixable = (n: number) => (scope.onlyFixable ? Math.round((n * 2) / 3) : n);
+  for (const r of repositories) r.vulnerabilities = fixable(r.vulnerabilities);
+  const vulnerabilities = fixable(sum(hosts)) + sum(repositories);
   return delay({
     hosts: hosts.length,
     hostsTotal: HOSTS.length,
@@ -164,7 +167,7 @@ export function previewVanta(scope: Scope): Promise<Preview> {
 export function saveVanta(input: Input): Promise<Status> {
   const c = checked(input);
   if (!input.clientSecret?.trim() && saved?.clientId !== c.clientId) fail(saved ? 'Enter the client secret again: the client id changed' : 'Vanta needs the app’s client secret');
-  saved = { ...c, scope: input.scope ?? saved?.scope ?? { hosts: [], repositories: [] }, at: Date.now() };
+  saved = { ...c, scope: input.scope ?? saved?.scope ?? { hosts: [], repositories: [], onlyFixable: false }, at: Date.now() };
   return delay(status(), 250);
 }
 

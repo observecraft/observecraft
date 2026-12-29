@@ -106,6 +106,7 @@ spec:
             {{- if and (eq .Values.clickhouse.mode "bundled") .Values.clickhouse.bundled.coldStorage.enabled }}
             - { name: OC_METRICS_COLD_AFTER_DAYS, value: {{ .Values.clickhouse.bundled.coldStorage.moveAfterDays | quote }} }
             {{- end }}
+            - { name: OC_RETENTION_PROFILES_DAYS, value: {{ .Values.retention.profilesDays | quote }} }
             - { name: OC_RETENTION_CI_DAYS, value: {{ .Values.retention.ciDays | quote }} }
             - { name: OC_RAW_LOGS_HOURS, value: {{ .Values.retention.rawLogsHours | quote }} }
             - { name: OC_DATA_DIR, value: /var/lib/observecraft }

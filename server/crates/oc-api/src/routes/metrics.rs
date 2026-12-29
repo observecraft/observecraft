@@ -1461,7 +1461,7 @@ pub struct MetricCatalogEntry {
 }
 
 /// Metrics reported in the last day: (name, kind, unit, description, attr_keys, res_keys) per
-/// metric and kind: unit and description from the series table, label keys from the tag index
+/// metric and kind: unit and description from the series table, label keys from the tag keys table
 /// (Scope bits 1: data-point attributes, 2: resource attributes).
 fn catalog_sql() -> String {
     format!(
@@ -1469,7 +1469,7 @@ fn catalog_sql() -> String {
            (SELECT MetricName AS name, toString(MetricType) AS kind, any(MetricUnit) AS unit, any(MetricDescription) AS description FROM otel.metrics_series \
             WHERE OrgId = {{oc_org:String}} AND {SINCE_A_DAY} GROUP BY MetricName, MetricType) AS s \
          LEFT JOIN (SELECT MetricName AS name, toString(MetricType) AS kind, groupUniqArrayIf(toString(Key), bitAnd(Scope, {point}) != 0) AS attr_keys, \
-                           groupUniqArrayIf(toString(Key), bitAnd(Scope, {resource}) != 0) AS res_keys FROM otel.metrics_tags \
+                           groupUniqArrayIf(toString(Key), bitAnd(Scope, {resource}) != 0) AS res_keys FROM otel.metrics_tag_keys \
                     WHERE OrgId = {{oc_org:String}} AND {SINCE_A_DAY} GROUP BY MetricName, MetricType) AS k ON s.name = k.name AND s.kind = k.kind",
         point = oc_query::TAG_POINT,
         resource = oc_query::TAG_RESOURCE,

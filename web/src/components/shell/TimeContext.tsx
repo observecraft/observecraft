@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import type { TimeRange } from '../../api/types';
 import { centeredEnd } from '../../lib/time';
+import { slidesNow } from './liveWindow';
 
 export interface RelativeRange {
   key: string;
@@ -45,12 +47,19 @@ export function TimeProvider({ children, initial = '1h' }: { children: ReactNode
   const [live, setLive] = useState(true);
   const [refreshVersion, setRefreshVersion] = useState(0);
 
-  // Live mode slides the window forward every 10s.
+  // Live mode slides the window forward, except in a hidden tab.
+  const queryClient = useQueryClient();
   useEffect(() => {
     if (!live) return;
-    const id = setInterval(() => setTo(Date.now()), 10_000);
+    let last = Date.now();
+    const id = setInterval(() => {
+      const now = Date.now();
+      if (document.hidden || !slidesNow(now - last, relative.ms, queryClient.isFetching() > 0)) return;
+      last = now;
+      setTo(now);
+    }, 2_000);
     return () => clearInterval(id);
-  }, [live]);
+  }, [live, relative.ms, queryClient]);
 
   const setRelative = useCallback((key: string) => {
     const r = RELATIVE_RANGES.find((x) => x.key === key);

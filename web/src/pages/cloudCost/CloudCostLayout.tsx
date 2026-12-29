@@ -6,12 +6,8 @@ import {
   CircleDollarSign,
   Cpu,
   Database,
-  FileBarChart,
-  GitFork,
-  History,
   Home,
   Lightbulb,
-  ListChecks,
   Map as MapIcon,
   Network,
   Package,
@@ -19,10 +15,8 @@ import {
   Puzzle,
   Settings,
   Sparkles,
-  Split,
   Table2,
   Tag,
-  Workflow,
   type LucideIcon,
 } from 'lucide-react';
 import { Menu } from '../../components/ui/Dropdown';
@@ -71,7 +65,6 @@ const SECTIONS: Section[] = [
     label: 'Analyze',
     tabs: [
       { to: '/cloud-cost/explorer', label: 'Explorer', icon: Table2 },
-      { to: '/cloud-cost/reports', label: 'Reports', icon: FileBarChart },
       { to: '/cloud-cost/tags', label: 'Tags', icon: Tag },
     ],
   },
@@ -79,18 +72,7 @@ const SECTIONS: Section[] = [
   {
     id: 'optimize',
     label: 'Optimize',
-    tabs: [
-      { to: '/cloud-cost/recommendations', label: 'Recommendations', icon: Lightbulb },
-      { to: '/cloud-cost/automations', label: 'Automations', icon: Workflow, isNew: true },
-    ],
-  },
-  {
-    id: 'allocate',
-    label: 'Allocate',
-    tabs: [
-      { to: '/cloud-cost/tag-pipelines', label: 'Tag Pipelines', icon: GitFork },
-      { to: '/cloud-cost/allocation-rules', label: 'Custom Allocation Rules', icon: Split },
-    ],
+    tabs: [{ to: '/cloud-cost/recommendations', label: 'Recommendations', icon: Lightbulb }],
   },
   {
     id: 'plan',
@@ -105,11 +87,7 @@ const SECTIONS: Section[] = [
     id: 'setup',
     label: 'Setup',
     under: 'summarize',
-    tabs: [
-      { to: '/cloud-cost/settings', label: 'Settings', icon: Settings },
-      { to: '/cloud-cost/data-history', label: 'Data History', icon: History },
-      { to: '/cloud-cost/onboarding', label: 'Onboarding Checklist', icon: ListChecks },
-    ],
+    tabs: [{ to: '/cloud-cost/settings', label: 'Settings', icon: Settings }],
   },
 ];
 

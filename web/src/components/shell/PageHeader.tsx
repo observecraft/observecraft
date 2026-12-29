@@ -58,11 +58,7 @@ export function TimePicker({ compact = false }: { compact?: boolean }) {
           <button className="btn time-icon" title="Back" onClick={() => t.shift(-1)}>
             <Rewind size={14} fill="currentColor" />
           </button>
-          <button
-            className={`btn time-icon${t.live ? ' btn-active' : ''}`}
-            title={t.live ? 'Pause live updates' : 'Resume live updates'}
-            onClick={() => t.setLive(!t.live)}
-          >
+          <button className={`btn time-icon${t.live ? ' btn-active' : ''}`} title={t.live ? 'Pause live updates' : 'Resume live updates'} onClick={() => t.setLive(!t.live)}>
             {t.live ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" />}
           </button>
           <button className="btn time-icon" title="Forward" onClick={() => t.shift(1)}>

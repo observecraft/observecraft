@@ -112,8 +112,18 @@ fn bucket_ms(r: TimeRange) -> i64 {
     (((r.to - r.from) / 60).max(60_000) / 60_000) * 60_000
 }
 
+/// Whether the Agents sent any event in the range, from the logs' counts by minute: most orgs have none, and finding
+/// that out from the logs themselves reads every log of the range.
+async fn has_events(st: &AppState, org: &str, access: &LogAccess, r: TimeRange) -> Result<bool, ApiError> {
+    let counts = super::logs::log_counts(st, org, access, &format!("source:{SOURCE}"), &[], r, DAY).await?;
+    Ok(counts.iter().any(|g| g.points.iter().any(|(_, n)| *n > 0.0)))
+}
+
 /// Event counts per (bucket, value of `field`) over the agent events matching `query`.
 async fn event_series(st: &AppState, org: &str, access: &LogAccess, query: &str, field: &str, r: TimeRange) -> Result<WpSeries, ApiError> {
+    if !has_events(st, org, access, r).await? {
+        return Ok(WpSeries::from_rows(r, bucket_ms(r), vec![]));
+    }
     let s = scope(org, access, r, &source_terms(query), None);
     let (e, p) = LogsSchema.field(field);
     let step = bucket_ms(r);
@@ -162,6 +172,9 @@ impl WpSeries {
 }
 
 async fn counts_by(st: &AppState, org: &str, access: &LogAccess, query: &str, field: &str, r: TimeRange, limit: usize) -> Result<Vec<KeyCount>, ApiError> {
+    if !has_events(st, org, access, r).await? {
+        return Ok(vec![]);
+    }
     let s = scope(org, access, r, &source_terms(query), None);
     let (e, p) = LogsSchema.field(field);
     let mut params: Vec<Param> = p.into_iter().collect();
@@ -592,7 +605,7 @@ pub async fn evaluate_findings(st: &AppState, org: &str, access: &LogAccess, r: 
     params.extend(p);
     params.extend(referenced.iter().map(|n| Param::Str(n.to_string())));
     let placeholders = vec!["?"; referenced.len()].join(", ");
-    let rows: Vec<MatchRow> = bind(
+    let query = bind(
         st.ch(org).query(&format!(
             "SELECT toString({rule_e}) AS r, host, toString({cid_e}) AS cid, any(tags['container_name']) AS cname, any(tags['image_name']) AS image, any(tags['env']) AS env, \
              any(service) AS svc, count() AS n, toInt64(toUnixTimestamp64Milli(min(timestamp))) AS first, toInt64(toUnixTimestamp64Milli(max(timestamp))) AS last \
@@ -600,9 +613,8 @@ pub async fn evaluate_findings(st: &AppState, org: &str, access: &LogAccess, r: 
             s.table, s.clause
         )),
         &params,
-    )
-    .fetch_all()
-    .await?;
+    );
+    let rows: Vec<MatchRow> = if has_events(st, org, access, r).await? { query.fetch_all().await? } else { vec![] };
     let triage = super::code_security::triage_map(st, org).await?;
     let mut hosts: HashSet<String> = agents.iter().filter(|a| a.is_cws_enabled).map(|a| a.hostname.clone()).collect();
     let mut containers: HashSet<String> = HashSet::new();

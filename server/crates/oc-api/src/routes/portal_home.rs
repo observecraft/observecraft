@@ -22,7 +22,6 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use super::apm::ENTRY;
 use super::logs::{bind, scope, TimeRange};
 use super::portal_sources::{self as sources, PortalProvider, PortalPullRequest, PortalTicket};
 use crate::auth::{Admin, AuthContext, Writer};
@@ -295,7 +294,7 @@ fn severity_level(severity: &str) -> &'static str {
 
 /// When the service was last deployed: the newest CI deployment, or the first span of its newest
 /// version unless that version was already running when the window began (then it's unknown).
-fn last_deploy(ci_deploy: Option<i64>, versions: &[(i64, i64)], window_start: i64) -> Option<i64> {
+pub(crate) fn last_deploy(ci_deploy: Option<i64>, versions: &[(i64, i64)], window_start: i64) -> Option<i64> {
     let newest = versions.iter().filter(|(first, _)| *first > window_start + DAY_MS).map(|(first, _)| *first).max();
     match (ci_deploy, newest) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -527,10 +526,10 @@ async fn entity_inputs(st: &AppState, ctx: &AuthContext, access: &LogAccess) -> 
     let versions = st
         .ch(org)
         .query(&format!(
-            "SELECT toString(ServiceName) AS service, toInt64(toUnixTimestamp64Milli(min(Timestamp))) AS first_seen, toInt64(toUnixTimestamp64Milli(max(Timestamp))) AS last_seen, \
-             toUInt8(ResourceAttributes['service.version'] != '') AS versioned \
-             FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL {ENTITY_DAYS} DAY AND {ENTRY} \
-             GROUP BY service, ResourceAttributes['service.version'] LIMIT 20000"
+            "SELECT toString(ServiceName) AS service, toInt64(toUnixTimestamp64Milli(min(FirstSeen))) AS first_seen, toInt64(toUnixTimestamp64Milli(max(LastSeen))) AS last_seen, \
+             toUInt8(Version != '') AS versioned \
+             FROM otel.service_versions WHERE OrgId = {{oc_org:String}} AND Hour >= toStartOfHour(now() - INTERVAL {ENTITY_DAYS} DAY) \
+             GROUP BY service, Version LIMIT 20000"
         ))
         .fetch_all::<VersionRow>();
     let deploys = st

@@ -81,10 +81,18 @@ const Row = memo(function Row({ h, columns, selected, onOpen }: { h: HostSummary
       )}
       {columns.has('cpu') && (
         <td className="ht-cpu">
-          <span>{h.cpuPct}%</span>
-          <span className="usage-bar usage-primary">
-            <span style={{ width: `${Math.max(3, h.cpuPct)}%` }} />
-          </span>
+          {h.cpuPct == null ? (
+            <span className="muted" title="No CPU metric in the last 5 minutes of the range">
+              No data
+            </span>
+          ) : (
+            <>
+              <span>{h.cpuPct}%</span>
+              <span className="usage-bar usage-primary">
+                <span style={{ width: `${Math.max(3, h.cpuPct)}%` }} />
+              </span>
+            </>
+          )}
         </td>
       )}
       {columns.has('errors') && (

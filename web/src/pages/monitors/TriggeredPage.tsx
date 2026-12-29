@@ -6,6 +6,7 @@ import { ErrorState, Loading } from '../../components/ui/AsyncState';
 import { Pager } from '../../components/ui/Pager';
 import { Facet, FacetCheck, MutedLeft, MuteMenu, PRIORITY_LABEL, StatusBadge, TagChips, ValuesFacet, fmtCount, fmtDateTime, fmtDuration, toggle } from './common';
 import { useBulk, useTriggered } from './queries';
+import { alertName } from './alertName';
 
 const STATUSES: { id: MonitorStatus; label: string; color: string }[] = [
   { id: 'alert', label: 'Alert', color: 'var(--mon-alert)' },
@@ -223,7 +224,7 @@ export function TriggeredPage() {
                       <td className="mon-name">
                         {g.draft && <span className="mon-draft">DRAFT</span>}
                         <Link to={`/monitors/${g.monitorId}`} onClick={(e) => e.stopPropagation()}>
-                          {g.name}
+                          {alertName(g.name, g.group)}
                         </Link>
                       </td>
                       <td className="col-group">{g.group === '*' ? <span className="mon-tag">*</span> : <TagChips tags={g.group.split(',')} max={2} />}</td>

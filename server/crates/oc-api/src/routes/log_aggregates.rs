@@ -18,6 +18,9 @@ const MINUTE_MS: i64 = 60_000;
 /// A per-minute aggregate of `oc.logs`: its table and the search keys it keeps, with their columns.
 pub(crate) struct Aggregate {
     pub table: &'static str,
+    /// The table behind `table` (a view merging replayed rows), sorted by org and minute: tells where the aggregate
+    /// starts without merging anything.
+    stored: &'static str,
     columns: &'static [(&'static str, &'static str)],
 }
 
@@ -25,6 +28,7 @@ pub(crate) struct Aggregate {
 /// Every row is an error log, so `status` is constant.
 pub(crate) const ERROR_GROUPS: Aggregate = Aggregate {
     table: "oc.error_issues_1m_read",
+    stored: "oc.error_issues_1m",
     columns: &[
         ("service", "service"),
         ("status", "'error'"),
@@ -40,6 +44,7 @@ pub(crate) const ERROR_GROUPS: Aggregate = Aggregate {
 /// Log counts of the standard facets (Log Explorer).
 pub(crate) const LOG_FACETS: Aggregate = Aggregate {
     table: "oc.log_facets_1m_read",
+    stored: "oc.log_facets_1m_dedup",
     columns: &[
         ("service", "service"),
         ("status", "status"),
@@ -132,7 +137,7 @@ struct MinuteRow {
 /// before the aggregate existed), or `None` while it has none.
 /// `ch` is the org's client (`AppState::ch`).
 pub(crate) async fn since(ch: &clickhouse::Client, org: &str, agg: &Aggregate) -> Result<Option<i64>, ApiError> {
-    let first = bind(ch.query(&format!("SELECT toInt64(toUnixTimestamp(minute)) * 1000 AS t FROM {} WHERE org_id = ? ORDER BY minute LIMIT 1", agg.table)), &[Param::Str(org.to_string())])
+    let first = bind(ch.query(&format!("SELECT toInt64(toUnixTimestamp(minute)) * 1000 AS t FROM {} WHERE org_id = ? ORDER BY minute LIMIT 1", agg.stored)), &[Param::Str(org.to_string())])
         .fetch_optional::<MinuteRow>()
         .await?;
     Ok(first.map(|r| r.t + MINUTE_MS))

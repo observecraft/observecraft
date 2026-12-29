@@ -31,6 +31,10 @@ pub const TABLE: &str = "otel.cloud_costs";
 const DAY_MS: i64 = 86_400_000;
 /// Groups a query returns at most; the rest are summed into one `Other` group.
 const MAX_GROUPS: usize = 200;
+/// Costs change when a bill or a file is read, which drops what is kept (`changed`): every widget of a cost page reads
+/// months of line items.
+const CACHE: &str = "cloud-cost";
+const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 /// The FileId of the demo seed's rows.
 const DEMO_FILE: &str = "demo";
 /// Days of costs the demo seed keeps.
@@ -328,7 +332,15 @@ pub async fn insert(st: &AppState, lines: &[CostLine]) -> Result<(), ApiError> {
         }
         crate::logproc::insert_rows(st, TABLE, ndjson).await.map_err(|e| ApiError::Internal(anyhow::anyhow!("writing cost line items failed: {e}")))?;
     }
+    for org in lines.iter().map(|l| l.org.as_str()).collect::<std::collections::BTreeSet<_>>() {
+        changed(st, org).await;
+    }
     Ok(())
+}
+
+/// The org's costs changed: what pages read of them is computed again.
+async fn changed(st: &AppState, org: &str) {
+    st.cache.invalidate(CACHE, org).await;
 }
 
 /// Removes a file's line items: writes them again, deleted, with a newer version.
@@ -341,6 +353,7 @@ pub async fn delete_file(st: &AppState, org: &str, file_id: &str) -> Result<(), 
          FROM (SELECT * FROM {TABLE} FINAL WHERE OrgId = {{oc_org:String}} AND FileId = ? AND IsDeleted = 0)"
     );
     st.ch(org).query(&sql).bind(version).bind(file_id).execute().await?;
+    changed(st, org).await;
     Ok(())
 }
 
@@ -410,7 +423,7 @@ pub struct CostQueryRequest {
     pub limit: Option<usize>,
 }
 
-#[derive(Serialize, ToSchema, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CostSeries {
     /// The group's tag values ("N/A" when the cost has no such tag); `{"other": "Other"}` for the rest.
@@ -422,7 +435,7 @@ pub struct CostSeries {
     pub previous_total: f64,
 }
 
-#[derive(Serialize, ToSchema, Debug)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CostQueryResult {
     /// Interval starts (epoch ms, UTC midnight).
@@ -525,6 +538,11 @@ pub async fn run_query(st: &AppState, org: &str, req: &CostQueryRequest) -> Resu
     if (to - from).num_days() > 3 * 366 {
         return Err(ApiError::BadRequest("the range can't exceed 3 years".into()));
     }
+    let key = format!("query|{from}|{to}|{:?}|{:?}|{}|{:?}|{:?}|{}", req.interval, req.cost_type, req.usage_only, req.limit, req.group_by, req.query);
+    Ok(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(CACHE, org, &key, CACHE_TTL, || read_query(st, org, req, from, to)).await?))
+}
+
+async fn read_query(st: &AppState, org: &str, req: &CostQueryRequest, from: NaiveDate, to: NaiveDate) -> Result<CostQueryResult, ApiError> {
     let (prev_from, prev_to) = previous(from, to);
     let mut group_params = Vec::new();
     let mut by = Vec::new();
@@ -644,14 +662,14 @@ pub struct CostTagsRequest {
     pub cost_type: CostType,
 }
 
-#[derive(Serialize, ToSchema, Debug)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CostTagValue {
     pub value: String,
     pub cost: f64,
 }
 
-#[derive(Serialize, ToSchema, Debug)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CostTag {
     pub key: String,
@@ -697,6 +715,11 @@ struct TagRow {
     responses((status = 200, body = Vec<CostTag>)), tag = "cloud-cost")]
 pub async fn tags(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json<CostTagsRequest>) -> ApiResult<Vec<CostTag>> {
     let (from, to) = days(req.range);
+    let key = format!("tags|{from}|{to}|{:?}|{}", req.cost_type, req.query);
+    Ok(Json(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(CACHE, &org, &key, CACHE_TTL, || read_tags(&st, &org, &req, from, to)).await?)))
+}
+
+async fn read_tags(st: &AppState, org: &str, req: &CostTagsRequest, from: NaiveDate, to: NaiveDate) -> Result<Vec<CostTag>, ApiError> {
     let f = cost_where(&req.query);
     let col = match req.cost_type {
         CostType::Amortized => "EffectiveCost",
@@ -713,21 +736,18 @@ pub async fn tags(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json
              SELECT arrayJoin(arrayConcat([{columns}], arrayZip(mapKeys(Tags), mapValues(Tags)))) AS kv, {col} AS cost, SubAccountName AS acct {base}) \
            WHERE kv.2 != '' GROUP BY k, v) GROUP BY k ORDER BY k"
     );
-    let ch = st.ch(&org);
+    let ch = st.ch(org);
     let rows: Vec<TagRow> = bind(ch.query(&sql), &params).fetch_all().await?;
     let total: f64 = bind(ch.query(&format!("SELECT toFloat64(sum({col})) {base}")), &params).fetch_one().await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| CostTag {
-                source: tag_source(&r.k).to_string(),
-                coverage: if total.abs() > f64::EPSILON { (r.covered / total).clamp(0.0, 1.0) } else { 0.0 },
-                values: r.top.into_iter().map(|(value, cost)| CostTagValue { value, cost: round(cost) }).collect(),
-                distinct_values: r.distinct,
-                accounts: r.accounts,
-                key: r.k,
-            })
-            .collect(),
-    ))
+    let tags = rows.into_iter().map(|r| CostTag {
+        source: tag_source(&r.k).to_string(),
+        coverage: if total.abs() > f64::EPSILON { (r.covered / total).clamp(0.0, 1.0) } else { 0.0 },
+        values: r.top.into_iter().map(|(value, cost)| CostTagValue { value, cost: round(cost) }).collect(),
+        distinct_values: r.distinct,
+        accounts: r.accounts,
+        key: r.k,
+    });
+    Ok(tags.collect())
 }
 
 // ================================================================ unit costs
@@ -743,7 +763,7 @@ pub struct UnitCostsRequest {
     pub group_by: Vec<String>,
 }
 
-#[derive(Serialize, ToSchema, Debug)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct UnitCostRow {
     /// The row's tag values ("N/A" when the usage has no such tag).
@@ -773,6 +793,11 @@ pub async fn unit_costs(State(st): State<AppState>, OrgId(org): OrgId, Json(req)
         return Err(ApiError::BadRequest("group by 1 to 6 tags".into()));
     }
     let (from, to) = days(req.range);
+    let key = format!("units|{from}|{to}|{:?}|{}", req.group_by, req.query);
+    Ok(Json(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(CACHE, &org, &key, CACHE_TTL, || read_unit_costs(&st, &org, &req, from, to)).await?)))
+}
+
+async fn read_unit_costs(st: &AppState, org: &str, req: &UnitCostsRequest, from: NaiveDate, to: NaiveDate) -> Result<Vec<UnitCostRow>, ApiError> {
     let mut params = Vec::new();
     let mut by = Vec::new();
     for k in &req.group_by {
@@ -790,17 +815,14 @@ pub async fn unit_costs(State(st): State<AppState>, OrgId(org): OrgId, Json(req)
         f.clause,
         by = by.join(", "),
     );
-    let rows: Vec<UnitRow> = bind(st.ch(&org).query(&sql), &params).fetch_all().await?;
-    Ok(Json(
-        rows.into_iter()
-            .map(|r| UnitCostRow {
-                tags: req.group_by.iter().cloned().zip(r.g.into_iter().map(|v| if v.is_empty() { "N/A".to_string() } else { v })).collect(),
-                usage_quantity: r.q,
-                amortized_cost: round(r.e),
-                on_demand_cost: round(r.l),
-            })
-            .collect(),
-    ))
+    let rows: Vec<UnitRow> = bind(st.ch(org).query(&sql), &params).fetch_all().await?;
+    let units = rows.into_iter().map(|r| UnitCostRow {
+        tags: req.group_by.iter().cloned().zip(r.g.into_iter().map(|v| if v.is_empty() { "N/A".to_string() } else { v })).collect(),
+        usage_quantity: r.q,
+        amortized_cost: round(r.e),
+        on_demand_cost: round(r.l),
+    });
+    Ok(units.collect())
 }
 
 // ================================================================ commitments
@@ -817,7 +839,7 @@ pub struct CommitmentsRequest {
 }
 
 /// A commitment type's daily figures.
-#[derive(Serialize, ToSchema, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitmentTypeSeries {
     /// `Savings Plan`, `Reserved Instance`, `Pre-purchase Plan`, `Committed Use Discount`, or `On-Demand`.
@@ -826,7 +848,7 @@ pub struct CommitmentTypeSeries {
     pub values: Vec<f64>,
 }
 
-#[derive(Serialize, ToSchema, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitmentUtilization {
     pub kind: String,
@@ -835,7 +857,7 @@ pub struct CommitmentUtilization {
     pub unused: f64,
 }
 
-#[derive(Serialize, ToSchema, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Commitment {
     pub id: String,
@@ -857,7 +879,7 @@ pub struct Commitment {
 }
 
 /// Coverage of one service and region.
-#[derive(Serialize, ToSchema, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CoverageRow {
     pub service: String,
@@ -867,7 +889,7 @@ pub struct CoverageRow {
     pub on_demand: f64,
 }
 
-#[derive(Serialize, ToSchema, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, ToSchema, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitmentsResult {
     /// Days (epoch ms, UTC midnight).
@@ -925,6 +947,11 @@ pub async fn commitments(State(st): State<AppState>, OrgId(org): OrgId, Json(req
     if (to - from).num_days() > 3 * 366 {
         return Err(ApiError::BadRequest("the range can't exceed 3 years".into()));
     }
+    let key = format!("commitments|{from}|{to}|{}|{}", req.provider, req.query);
+    Ok(Json(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(CACHE, &org, &key, CACHE_TTL, || read_commitments(&st, &org, &req, from, to)).await?)))
+}
+
+async fn read_commitments(st: &AppState, org: &str, req: &CommitmentsRequest, from: NaiveDate, to: NaiveDate) -> Result<CommitmentsResult, ApiError> {
     let f = cost_where(&req.query);
     let mut params = vec![Param::Str(from.to_string()), Param::Str(to.to_string()), Param::Str(req.provider.to_ascii_lowercase())];
     params.extend(f.params);
@@ -933,7 +960,7 @@ pub async fn commitments(State(st): State<AppState>, OrgId(org): OrgId, Json(req
          AND lower(ChargeCategory) = 'usage' AND {}",
         f.clause
     );
-    let ch = st.ch(&org);
+    let ch = st.ch(org);
     let sql = format!(
         "SELECT toInt64(toUnixTimestamp(toDateTime(ChargeDate, 'UTC'))) * 1000 AS t, toString(ServiceName) AS service, toString(RegionName) AS region, \
          toString(CommitmentDiscountType) AS kind, CommitmentDiscountId AS id, toString(CommitmentDiscountStatus) AS status, \
@@ -953,7 +980,7 @@ pub async fn commitments(State(st): State<AppState>, OrgId(org): OrgId, Json(req
         buckets.push(day_ms(d));
         d += chrono::Duration::days(1);
     }
-    Ok(Json(assemble_commitments(buckets, rows, meta)))
+    Ok(assemble_commitments(buckets, rows, meta))
 }
 
 fn assemble_commitments(buckets: Vec<i64>, rows: Vec<CommitRow>, meta: Vec<CommitMeta>) -> CommitmentsResult {
@@ -1588,8 +1615,14 @@ mod tests {
             version: 1,
             deleted: 0,
         };
+        // What a page reads is kept, until the costs change.
+        let now = Utc::now().timestamp_millis();
+        let req = CostQueryRequest { query: String::new(), cost_type: CostType::Billed, usage_only: false, group_by: vec![], range: TimeRange { from: now - 400 * DAY_MS, to: now }, interval: CostInterval::Month, limit: None };
+        assert_eq!(run_query(st, &org, &req).await.unwrap().total, 0.0);
         insert(st, &[line("a", 0, 1.0), line("a", 1, 2.0), line("b", 0, 4.0)]).await.unwrap();
+        assert_eq!(run_query(st, &org, &req).await.unwrap().total, 7.0);
         delete_file(st, &org, "a").await.unwrap();
+        assert_eq!(run_query(st, &org, &req).await.unwrap().total, 4.0);
         let left: f64 = st.ch(&org).query(&format!("SELECT toFloat64(sum(BilledCost)) FROM {TABLE} FINAL WHERE OrgId = {{oc_org:String}} AND IsDeleted = 0")).fetch_one().await.unwrap();
         assert_eq!(left, 4.0);
     }

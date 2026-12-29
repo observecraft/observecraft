@@ -33,7 +33,7 @@ const GROUP_OPTIONS = [
 
 function toCsv(hosts: HostSummary[]): string {
   const rows = [['host', 'cloud', 'os', 'env', 'team', 'cpu_pct', 'mem_pct', 'monitors_alert', 'monitors_ok']].concat(
-    hosts.map((h) => [h.name, h.cloud, h.os, h.env ?? '', h.team ?? '', String(h.cpuPct), String(h.memPct), String(h.monitors.alert), String(h.monitors.ok)]),
+    hosts.map((h) => [h.name, h.cloud, h.os, h.env ?? '', h.team ?? '', String(h.cpuPct ?? ''), String(h.memPct ?? ''), String(h.monitors.alert), String(h.monitors.ok)]),
   );
   return rows.map((r) => r.join(',')).join('\n');
 }

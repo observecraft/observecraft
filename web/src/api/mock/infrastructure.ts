@@ -32,6 +32,8 @@ function hashSeed(s: string): number {
 }
 
 export interface StoredHost extends HostSummary {
+  cpuPct: number;
+  memPct: number;
   seed: number;
   cluster: string | null;
   region: string | null;

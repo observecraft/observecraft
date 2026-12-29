@@ -87,8 +87,9 @@ pub struct HostSummary {
     pub team: Option<String>,
     pub gpu: bool,
     pub monitors: HostMonitorCounts,
-    pub cpu_pct: f64,
-    pub mem_pct: f64,
+    /// Null without a point in the last 5 minutes of the range: no data isn't an idle host.
+    pub cpu_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
     /// APM error spans from this host in range; null when no services on it send traces.
     pub error_spans: Option<u64>,
 }
@@ -126,8 +127,8 @@ pub(crate) fn host_software(res: &HashMap<String, String>, apps: &[String]) -> V
 pub(crate) struct HostRow {
     pub(crate) summary: HostSummary,
     pub(crate) res: HashMap<String, String>,
-    cpu_user: f64,
-    load1: f64,
+    cpu_user: Option<f64>,
+    load1: Option<f64>,
     uptime: Option<f64>,
     /// Epoch ms of the host's latest CPU point in range.
     pub(crate) last_seen: i64,
@@ -152,13 +153,13 @@ impl HostRow {
         }
     }
 
-    fn metric(&self, metric: &str) -> f64 {
+    fn metric(&self, metric: &str) -> Option<f64> {
         match metric {
             "system.cpu.user" => self.cpu_user,
-            "system.mem.pct_usable" => 100.0 - self.summary.mem_pct,
-            "system.uptime" => self.uptime.unwrap_or(0.0),
+            "system.mem.pct_usable" => self.summary.mem_pct.map(|m| 100.0 - m),
+            "system.uptime" => self.uptime,
             "system.load.1" => self.load1,
-            _ => 0.0,
+            _ => None,
         }
     }
 }
@@ -173,6 +174,11 @@ fn finite(v: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+/// A share (0–1) as a percentage; none when nothing was reported (an average of no points).
+fn percent(share: f64) -> Option<f64> {
+    share.is_finite().then(|| round1(share * 100.0))
 }
 
 fn round1(v: f64) -> f64 {
@@ -380,14 +386,14 @@ pub(crate) async fn load_hosts(st: &AppState, org: &str, range: TimeRange) -> Re
                 team: get("team"),
                 gpu: false,
                 monitors: HostMonitorCounts::default(),
-                cpu_pct: round1(finite((1.0 - i.idle) * 100.0).clamp(0.0, 100.0)),
-                mem_pct: round1(finite(v.map_or(f64::NAN, |v| v.mem) * 100.0)),
+                cpu_pct: percent((1.0 - i.idle).clamp(0.0, 1.0)),
+                mem_pct: v.and_then(|v| percent(v.mem)),
                 error_spans: span.map(|s| s.errors),
             };
             HostRow {
                 summary,
-                cpu_user: round1(finite(i.user * 100.0)),
-                load1: v.map_or(0.0, |v| finite(v.load1)),
+                cpu_user: percent(i.user),
+                load1: v.map(|v| v.load1).filter(|l| l.is_finite()),
                 uptime: v.map(|v| v.uptime).filter(|u| u.is_finite() && *u > 0.0),
                 last_seen: i.seen,
                 res,
@@ -489,7 +495,7 @@ pub async fn search(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Js
         .filter(|h| {
             req.metric_filters.iter().all(|f| {
                 let v = h.metric(&f.metric);
-                f.min.map_or(true, |m| v >= m) && f.max.map_or(true, |m| v <= m)
+                f.min.is_none_or(|m| v.is_some_and(|v| v >= m)) && f.max.is_none_or(|m| v.is_some_and(|v| v <= m))
             })
         })
         .collect();
@@ -499,8 +505,8 @@ pub async fn search(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Js
     };
     let by_field = |a: &HostRow, b: &HostRow| {
         let o = match req.sort.field {
-            HostSortField::Cpu => a.summary.cpu_pct.total_cmp(&b.summary.cpu_pct),
-            HostSortField::Mem => a.summary.mem_pct.total_cmp(&b.summary.mem_pct),
+            HostSortField::Cpu => a.summary.cpu_pct.unwrap_or(-1.0).total_cmp(&b.summary.cpu_pct.unwrap_or(-1.0)),
+            HostSortField::Mem => a.summary.mem_pct.unwrap_or(-1.0).total_cmp(&b.summary.mem_pct.unwrap_or(-1.0)),
             HostSortField::Env => a.summary.env.cmp(&b.summary.env),
             HostSortField::Monitors => (a.summary.monitors.alert, a.summary.monitors.warn).cmp(&(b.summary.monitors.alert, b.summary.monitors.warn)),
             HostSortField::Name => a.summary.name.cmp(&b.summary.name),
@@ -1019,6 +1025,13 @@ fn host_type_label(platform: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_without_points_has_no_usage_rather_than_zero() {
+        assert_eq!(percent((1.0 - f64::NAN).clamp(0.0, 1.0)), None);
+        assert_eq!(percent((1.0_f64 - 0.601).clamp(0.0, 1.0)), Some(39.9));
+        assert_eq!(percent(0.0), Some(0.0));
+    }
 
     #[test]
     fn datadog_agent_memory_is_in_mebibytes_unless_its_unit_says_otherwise() {

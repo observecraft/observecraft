@@ -87,7 +87,8 @@ or SDK features.
   - SBOMs of hosts and container images `/api/v2/sbom` (agent-payload protobuf, `datadog_sbom.rs`), passed to the
     server and stored in Postgres `csm_sbom_entities` / `csm_packages` (Cloud Security, `cloud_security.rs`);
   - live processes and containers `/api/v1/collector` and `/api/v1/container`, stored as `process.*` / `container.*` metrics;
-  - network connections and DNS stats `/api/v1/connections`, stored in `otel.otel_network` (Cloud Network Monitoring);
+  - network connections and DNS stats `/api/v1/connections`, stored in `otel.otel_network` and per minute without the
+    client ports in `otel.network_flows_1m` / `network_dns_1m`, which Cloud Network Monitoring reads;
   - Data Streams pathway checkpoints `/api/v0.1/pipeline_stats` (the tracers' gzip'd msgpack with DDSketches, via the
     trace-agent; `datadog_dsm.rs`), stored as `oc.signal = dd.pathways` records in `otel.otel_pathways`; the Data Streams
     map and Measure use their counts, edge and end-to-end latencies where they exist, the messaging spans elsewhere;

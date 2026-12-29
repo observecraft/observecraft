@@ -6,7 +6,7 @@ import { searchDashboards } from '../../api/dashboards/client';
 import { DashboardIcon } from '../brand/DashboardIcon';
 import { searchMonitors } from '../../api/monitors/client';
 import { searchTeams, searchUsers } from '../../api/identity/client';
-import { NAV_FOOTER, NAV_SECTIONS } from './navMenus';
+import { SIDEBAR_FOOTER, SIDEBAR_SECTIONS } from './navMenus';
 import { buildPageIndex, entriesForChip, rankEntries, type PageChip, type SearchEntry } from './searchIndex';
 
 type EntityChip = 'dashboard' | 'monitor' | 'team' | 'user';
@@ -21,10 +21,10 @@ const CHIPS: { key: Chip; label: string; icon: LucideIcon }[] = [
   { key: 'user', label: 'User', icon: User },
 ];
 
-const PAGES = buildPageIndex(NAV_SECTIONS, NAV_FOOTER);
+const PAGES = buildPageIndex(SIDEBAR_SECTIONS, SIDEBAR_FOOTER);
 // Each page shows the icon of the sidebar item it sits under.
 const PAGE_ICONS = new Map<string, LucideIcon>(
-  [...NAV_SECTIONS.flat(), ...NAV_FOOTER].flatMap((i) => [
+  [...SIDEBAR_SECTIONS.flat(), ...SIDEBAR_FOOTER].flatMap((i) => [
     [i.to, i.icon] as const,
     ...(i.menu ?? []).flatMap((g) => [...(g.to ? [g.to] : []), ...g.columns.flat().map((l) => l.to)].map((to) => [to, i.icon] as const)),
   ]),

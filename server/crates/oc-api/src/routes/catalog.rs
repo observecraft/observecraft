@@ -309,9 +309,12 @@ fn from_host(h: &HostRow) -> CatalogResource {
     let mut attributes = BTreeMap::from([
         ("os".to_string(), enum_str(&s.os)),
         ("collector".to_string(), s.collectors.iter().map(enum_str).collect::<Vec<_>>().join(", ")),
-        ("cpu_pct".to_string(), s.cpu_pct.to_string()),
-        ("mem_pct".to_string(), s.mem_pct.to_string()),
     ]);
+    for (key, pct) in [("cpu_pct", s.cpu_pct), ("mem_pct", s.mem_pct)] {
+        if let Some(pct) = pct {
+            attributes.insert(key.into(), pct.to_string());
+        }
+    }
     if let Some(d) = &s.distro {
         attributes.insert("distro".into(), d.clone());
     }

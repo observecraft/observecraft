@@ -255,7 +255,7 @@ async fn retention_changes_reach_existing_parts() {
     migrated(&cfg).await;
     let ch = clickhouse::Client::default().with_url(&url).with_user(&user).with_password(&password).with_setting("mutations_sync", "2");
     let org = format!("retention-test-{}", std::process::id());
-    let days = |raw: u32| oc_store::RetentionDays { traces: 15, traces_max: 90, metrics: raw, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 0 };
+    let days = |raw: u32| oc_store::RetentionDays { traces: 15, traces_max: 90, metrics: raw, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 0 };
     let count = || {
         let (ch, org) = (ch.clone(), org.clone());
         async move { ch.query(&format!("SELECT count() FROM otel.metrics_samples WHERE OrgId = '{org}'")).fetch_one::<u64>().await.expect("count") }
@@ -326,7 +326,7 @@ async fn old_metric_parts_move_to_cold_storage() {
     let password = std::env::var("OC_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
     let cfg = ClickHouseConfig { url: url.clone(), user: user.clone(), password: password.clone(), database: "oc".into(), cluster: None };
     migrate_clickhouse(&cfg, false).await.expect("migrate");
-    let r = oc_store::RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 2 };
+    let r = oc_store::RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 2 };
     oc_store::apply_retention(&cfg, r).await.expect("retention with cold storage");
     let ch = clickhouse::Client::default().with_url(&url).with_user(&user).with_password(&password);
     let org = format!("cold-test-{}", std::process::id());
@@ -358,4 +358,22 @@ async fn old_metric_parts_move_to_cold_storage() {
     assert!(disks.contains(&"1:default".to_string()), "the 1-day-old part stays local: {disks:?}");
     let n: u64 = ch.query(&format!("SELECT count() FROM otel.metrics_samples WHERE OrgId = '{org}'")).fetch_one().await.expect("count");
     assert_eq!(n, 20, "cold parts stay queryable");
+}
+
+/// A system log ClickHouse set aside is dropped a week after its last write, not before, and nothing else is.
+#[tokio::test]
+async fn system_logs_set_aside_are_dropped_a_week_later() {
+    let Ok(url) = std::env::var("OC_TEST_CLICKHOUSE_URL") else { return };
+    if std::env::var_os("OC_TEST_CLICKHOUSE_CLUSTER").is_some() {
+        return;
+    }
+    let user = std::env::var("OC_TEST_CLICKHOUSE_USER").unwrap_or_else(|_| "default".into());
+    let password = std::env::var("OC_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default();
+    let cfg = ClickHouseConfig { url: url.clone(), user: user.clone(), password: password.clone(), database: "oc".into(), cluster: None };
+    let ch = clickhouse::Client::default().with_url(&url).with_user(&user).with_password(&password);
+    ch.query("CREATE TABLE IF NOT EXISTS system.octest_log_7 (n UInt8) ENGINE = MergeTree ORDER BY n").execute().await.unwrap();
+    let dropped = oc_store::drop_renamed_system_logs(&cfg).await.unwrap();
+    assert!(!dropped.contains(&"octest_log_7".to_string()) && dropped.iter().all(|t| t.rsplit('_').next().is_some_and(|n| n.parse::<u32>().is_ok())), "{dropped:?}");
+    assert_eq!(oc_store::renamed_system_logs(&cfg, 0).await.unwrap().iter().filter(|t| *t == "octest_log_7").count(), 1);
+    ch.query("DROP TABLE system.octest_log_7").execute().await.unwrap();
 }

@@ -24,7 +24,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 
-use super::apm::ENTRY;
 use super::logs::{bind, scope, TimeRange};
 use super::scorecard_rules::{self as rules, BuiltinRule, OrgFacts, Scope, ScorecardOutcomeState, ServiceFacts, Verdict, VersionSeen, DAY_MS};
 use crate::auth::{AuthContext, Writer};
@@ -592,9 +591,9 @@ async fn read_telemetry(st: &AppState, org: &str) -> Result<BTreeMap<String, Tel
     let versions = st
         .ch(org)
         .query(&format!(
-            "SELECT toString(ServiceName) AS service, ResourceAttributes['service.version'] AS version, toInt64(toUnixTimestamp64Milli(min(Timestamp))) AS first_seen, \
-             toInt64(toUnixTimestamp64Milli(max(Timestamp))) AS last_seen, countIf(Timestamp >= now() - INTERVAL 7 DAY) AS recent \
-             FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL {} DAY AND {ENTRY} GROUP BY service, version",
+            "SELECT toString(ServiceName) AS service, Version AS version, toInt64(toUnixTimestamp64Milli(min(FirstSeen))) AS first_seen, \
+             toInt64(toUnixTimestamp64Milli(max(LastSeen))) AS last_seen, sumIf(Spans, Hour >= toStartOfHour(now() - INTERVAL 7 DAY)) AS recent \
+             FROM otel.service_versions WHERE OrgId = {{oc_org:String}} AND Hour >= toStartOfHour(now() - INTERVAL {} DAY) GROUP BY service, version",
             rules::DEPLOY_WINDOW_DAYS
         ))
         .fetch_all::<VersionRow>();

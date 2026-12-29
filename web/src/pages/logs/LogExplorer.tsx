@@ -156,7 +156,7 @@ export function LogExplorer() {
                 <button className="toolbar-toggle" onClick={() => setShowFacets((s) => !s)}>
                   <PanelLeft size={14} /> Facets
                 </button>
-                <span className="log-count">{(page.data?.total ?? 0).toLocaleString()} logs</span>
+                <span className="log-count">{page.data ? `${page.data.total.toLocaleString()} logs` : page.isError ? 'Search failed' : 'Searching…'}</span>
                 <div className="toolbar-right">
                   <button className="btn" onClick={openInDashboard} disabled={createDashboard.isPending}>
                     <LayoutDashboard size={14} /> Open in Dashboards
@@ -186,6 +186,10 @@ export function LogExplorer() {
                     setViz('list');
                   }}
                 />
+              ) : page.isError ? (
+                <ErrorState error={page.error} onRetry={() => page.refetch()} />
+              ) : page.isPending ? (
+                <Loading label="Searching logs…" />
               ) : viz === 'list' ? (
                 <LogTable logs={rows} selectedId={selectedLog?.id ?? null} onSelect={setSelectedLog} options={tableOptions} />
               ) : (

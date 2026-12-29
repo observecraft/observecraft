@@ -814,7 +814,7 @@ pub struct AiDiscoverRequest {
 #[utoipa::path(post, path = "/api/v1/ai-guard/discover", operation_id = "ai_guard_discover", request_body = AiDiscoverRequest, responses((status = 200, body = AiDiscover)), tag = "ai-guard")]
 pub async fn discover(State(st): State<AppState>, ctx: AuthContext, Json(req): Json<AiDiscoverRequest>) -> ApiResult<AiDiscover> {
     let org = &ctx.org_id;
-    let (provider, model, call) = (attrs::first_sql(attrs::PROVIDER_KEYS), attrs::first_sql(attrs::MODEL_KEYS), attrs::is_call_sql());
+    let (provider, model, call) = (attrs::first_sql(attrs::PROVIDER_KEYS), attrs::first_sql(attrs::MODEL_KEYS), format!("{} AND {}", attrs::is_llm_sql(), attrs::is_call_sql()));
     let (tin, tout) = (attrs::input_tokens_sql(), attrs::output_tokens_sql());
     #[derive(clickhouse::Row, Deserialize)]
     struct U {

@@ -667,7 +667,7 @@ pub(crate) async fn custom_objects(st: &AppState, org: &str, kinds: &[&str]) -> 
         .collect())
 }
 
-#[derive(clickhouse::Row, Deserialize)]
+#[derive(clickhouse::Row, Serialize, Deserialize, Clone)]
 struct PodContainerUsage {
     cluster: String,
     namespace: String,
@@ -680,8 +680,17 @@ struct PodContainerUsage {
     hours: f64,
 }
 
-/// 24 hours of usage per (pod, container) in 5-minute steps, from either collector.
+/// Shared cache namespace of the pods' usage, and how long it is reused.
+const POD_USAGE: &str = "kube_pod_usage";
+const POD_USAGE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 24 hours of usage per (pod, container), reused for a few minutes: it reads a day of every container's points.
 async fn pod_usage(st: &AppState, org: &str) -> Result<Vec<PodContainerUsage>, ApiError> {
+    Ok(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(POD_USAGE, org, "", POD_USAGE_TTL, || read_pod_usage(st, org)).await?))
+}
+
+/// [`pod_usage`] in 5-minute steps, from either collector.
+async fn read_pod_usage(st: &AppState, org: &str) -> Result<Vec<PodContainerUsage>, ApiError> {
     let now = now_ms();
     let src = points_subquery("gauge", USAGE_METRICS);
     let rows = with_window(st.ch(org), now - 24 * 3_600_000, now + OPEN_END_MS)

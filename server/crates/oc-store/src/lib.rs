@@ -146,6 +146,18 @@ const CH_MIGRATIONS: &[(&str, &str)] = &[
         "0024_resource_changes_detected",
         include_str!("../../../migrations/clickhouse/0024_resource_changes_detected.sql"),
     ),
+    (
+        "0025_llm_span_flag",
+        include_str!("../../../migrations/clickhouse/0025_llm_span_flag.sql"),
+    ),
+    (
+        "0026_catalog_aggregates",
+        include_str!("../../../migrations/clickhouse/0026_catalog_aggregates.sql"),
+    ),
+    (
+        "0027_network_minutes",
+        include_str!("../../../migrations/clickhouse/0027_network_minutes.sql"),
+    ),
 ];
 
 /// Migrations of the schema before 0001_schema (no org-first sort keys, no cluster support).
@@ -378,13 +390,15 @@ pub async fn migrate_postgres(pool: &PgPool) -> anyhow::Result<()> {
 pub struct RetentionDays {
     /// Spans of orgs that didn't choose a retention.
     pub traces: u32,
-    /// Longest span retention any org may choose (the trace-id lookup table keeps this long).
+    /// Longest span retention of any org: the trace-id lookup table keeps this long.
     pub traces_max: u32,
     /// Raw metric samples, and the 5-minute and 1-hour rollups, of orgs that didn't choose.
     pub metrics: u32,
     pub metrics_5m: u32,
     pub metrics_1h: u32,
     pub ci: u32,
+    /// Continuous profiles.
+    pub profiles: u32,
     /// Hours every ingested log stays in `oc.logs_raw` (archives read it).
     pub raw_logs_hours: u32,
     /// Days after which metric samples and rollups move to the `cold` volume of the
@@ -433,6 +447,7 @@ fn delete_ttls(r: RetentionDays) -> Vec<(&'static str, String)> {
         ("otel.otel_traces_trace_id_ts", format!("toDate(Start) + INTERVAL {} DAY", r.traces_max)),
         ("otel.otel_ci_traces", format!("toDate(Timestamp) + INTERVAL {} DAY", r.ci)),
         ("otel.otel_ci_traces_trace_id_ts", format!("toDate(Start) + INTERVAL {} DAY", r.ci)),
+        ("otel.profiles", format!("toDateTime(Start) + INTERVAL {} DAY", r.profiles)),
         ("otel.metrics_log_samples", format!("toDateTime(TimeUnix) + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics)),
         ("otel.metrics_log_dist_samples", format!("toDateTime(TimeUnix) + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics)),
         ("otel.metrics_samples", format!("toDateTime(TimeUnix) + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics)),
@@ -445,6 +460,9 @@ fn delete_ttls(r: RetentionDays) -> Vec<(&'static str, String)> {
         // The tag index lives as long as its series.
         ("otel.metrics_tags", format!("LastSeen + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics.max(r.metrics_5m).max(r.metrics_1h))),
         ("otel.metrics_tag_values", format!("LastSeen + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics.max(r.metrics_5m).max(r.metrics_1h))),
+        ("otel.metrics_tag_keys", format!("LastSeen + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.metrics.max(r.metrics_5m).max(r.metrics_1h))),
+        // As long as the spans it is made of.
+        ("otel.service_versions", format!("Hour + toIntervalDay(if(RetentionDays = 0, {}, RetentionDays))", r.traces)),
     ]
 }
 
@@ -496,8 +514,35 @@ pub async fn apply_retention(cfg: &ClickHouseConfig, r: RetentionDays) -> anyhow
             tracing::info!(table, ttl, "retention changed; recalculating existing parts");
         }
     }
-    tracing::info!(traces = r.traces, traces_max = r.traces_max, metrics = r.metrics, metrics_5m = r.metrics_5m, metrics_1h = r.metrics_1h, ci = r.ci, raw_logs_hours = r.raw_logs_hours, "retention applied");
+    tracing::info!(traces = r.traces, traces_max = r.traces_max, metrics = r.metrics, metrics_5m = r.metrics_5m, metrics_1h = r.metrics_1h, ci = r.ci, profiles = r.profiles, raw_logs_hours = r.raw_logs_hours, "retention applied");
     Ok(())
+}
+
+/// Days a system log ClickHouse renamed is kept after its last write.
+const RENAMED_LOG_DAYS: u32 = 7;
+
+/// The diagnostic logs ClickHouse set aside, not written for `days` days: when an upgrade or a changed setting alters a
+/// system log's structure, it renames the table to `<name>_<n>`, starts a new one, and never removes the old.
+pub async fn renamed_system_logs(cfg: &ClickHouseConfig, days: u32) -> anyhow::Result<Vec<String>> {
+    Ok(cfg
+        .admin()
+        .query(
+            "SELECT t.name FROM system.tables t LEFT JOIN (SELECT table, max(modification_time) AS written FROM system.parts WHERE database = 'system' GROUP BY table) p ON p.table = t.name \
+             WHERE t.database = 'system' AND match(t.name, '^[a-z_]+_log_[0-9]+$') AND t.engine LIKE '%MergeTree' \
+             AND greatest(p.written, t.metadata_modification_time) <= now() - toIntervalDay(?) ORDER BY t.name",
+        )
+        .bind(days)
+        .fetch_all()
+        .await?)
+}
+
+/// Drops [`renamed_system_logs`] a week old (no TTL, up to gigabytes each); returns their names.
+pub async fn drop_renamed_system_logs(cfg: &ClickHouseConfig) -> anyhow::Result<Vec<String>> {
+    let names = renamed_system_logs(cfg, RENAMED_LOG_DAYS).await?;
+    for name in &names {
+        cfg.admin().query(&format!("DROP TABLE IF EXISTS system.`{name}`")).execute().await.with_context(|| format!("drop system.{name}"))?;
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -683,9 +728,9 @@ mod tests {
         let stmts = all(Some("oc"));
         assert!(stmts.iter().any(|s| s.contains("Distributed('oc', 'otel', 'metrics_tags_local', SeriesId)")));
         assert!(stmts.iter().any(|s| s.contains("Distributed('oc', 'otel', 'metrics_tag_values_local', cityHash64(OrgId, Key))")));
-        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 0 };
+        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 0 };
         let ttls = retention_ttls(r);
-        for t in ["otel.metrics_tags", "otel.metrics_tag_values"] {
+        for t in ["otel.metrics_tags", "otel.metrics_tag_values", "otel.metrics_tag_keys"] {
             assert_eq!(ttls.iter().find(|(n, _)| *n == t).map(|(_, ttl)| ttl.as_str()), Some("LastSeen + toIntervalDay(if(RetentionDays = 0, 395, RetentionDays))"), "{t}");
         }
     }
@@ -698,7 +743,7 @@ mod tests {
             // The ingest tables (their copies) stay.
             assert!(objects.iter().any(|(n, _)| n.starts_with("otel.metrics_ingest_gauge")));
         }
-        assert!(delete_ttls(RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 0 })
+        assert!(delete_ttls(RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 0 })
             .iter()
             .all(|(t, _)| !t.starts_with("otel.otel_metrics_")));
     }
@@ -758,9 +803,10 @@ mod tests {
 
     #[test]
     fn metrics_storage_ttls_default_to_the_install_retention() {
-        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 0 };
+        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 0 };
         let ttls = retention_ttls(r);
         let ttl = |t: &str| ttls.iter().find(|(table, _)| *table == t).map(|(_, ttl)| ttl.clone()).unwrap_or_else(|| panic!("no TTL for {t}"));
+        assert_eq!(ttl("otel.profiles"), "toDateTime(Start) + INTERVAL 3 DAY");
         // Rows without an org choice (RetentionDays = 0) use the install's retention.
         assert_eq!(ttl("otel.metrics_samples"), "toDateTime(TimeUnix) + toIntervalDay(if(RetentionDays = 0, 30, RetentionDays))");
         assert_eq!(ttl("otel.metrics_rollup_5m"), "Bucket + toIntervalDay(if(RetentionDays = 0, 90, RetentionDays))");
@@ -775,7 +821,7 @@ mod tests {
 
     #[test]
     fn metric_storage_moves_to_cold_storage_when_configured() {
-        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, raw_logs_hours: 72, metrics_cold_after_days: 7 };
+        let r = RetentionDays { traces: 15, traces_max: 90, metrics: 30, metrics_5m: 90, metrics_1h: 395, ci: 30, profiles: 3, raw_logs_hours: 72, metrics_cold_after_days: 7 };
         let ttls = retention_ttls(r);
         let ttl = |t: &str| ttls.iter().find(|(table, _)| *table == t).map(|(_, ttl)| ttl.clone()).unwrap();
         // Parts older than a week move to the cold volume, then are dropped at their retention.

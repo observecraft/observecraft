@@ -20,6 +20,9 @@ use crate::state::{AppState, OrgId};
 use oc_query::short_tag;
 
 /// Cache namespace of each metric's first submission (a scan of the hourly rollups).
+/// The catalog's counts over a range of whole buckets.
+const STATS: &str = "metric_catalog_stats";
+const STATS_TTL: Duration = Duration::from_secs(1800);
 const FIRST_SEEN: &str = "metric_first_seen";
 const FIRST_SEEN_TTL: Duration = Duration::from_secs(600);
 /// Values listed per tag key in a metric's details.
@@ -53,7 +56,7 @@ pub struct VolumePoint {
     pub series: u64,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogStats {
     pub metrics: Vec<MetricStats>,
@@ -95,10 +98,11 @@ fn rollup_table(range: &TimeRange) -> &'static str {
     }
 }
 
-/// Distinct series per bucket in the range, of one metric or of all.
+/// Distinct series per bucket in the range, of one metric or of all: `uniq` is exact for a metric's series and within
+/// 1% for an org's hundreds of thousands, in a fraction of `uniqExact`'s time and memory.
 fn timeline_sql(range: &TimeRange, one_metric: bool) -> String {
     format!(
-        "SELECT toInt64(toUnixTimestamp(Bucket)) * 1000 AS t, uniqExact(SeriesId) AS series FROM {} \
+        "SELECT toInt64(toUnixTimestamp(Bucket)) * 1000 AS t, uniq(SeriesId) AS series FROM {} \
          WHERE OrgId = {{oc_org:String}}{} AND Bucket >= toDateTime(intDiv(?, 1000)) AND Bucket <= toDateTime(intDiv(?, 1000)) \
          GROUP BY Bucket ORDER BY Bucket",
         rollup_table(range),
@@ -140,35 +144,49 @@ async fn first_seen(st: &AppState, org: &str) -> Result<Arc<Vec<FirstSeenRow>>, 
 #[utoipa::path(post, path = "/api/v1/metrics/catalog/stats", operation_id = "metric_catalog_stats", request_body = CatalogStatsRequest, responses((status = 200, body = CatalogStats)), tag = "metrics")]
 pub async fn stats(State(st): State<AppState>, OrgId(org): OrgId, Json(req): Json<CatalogStatsRequest>) -> ApiResult<CatalogStats> {
     req.range.validate()?;
-    let span = req.range.to - req.range.from;
-    let ch = st.ch(&org);
+    let range = whole_buckets(&req.range);
+    let key = format!("{}-{}", range.from, range.to);
+    let stats = st.cache.get_or_load(STATS, &org, &key, STATS_TTL, || read_stats(&st, &org, &range)).await?;
+    Ok(Json((*stats).clone()))
+}
+
+/// The range widened to whole buckets of its rollup table, so everyone looking at "the past month" within the hour
+/// shares one read of it.
+fn whole_buckets(range: &TimeRange) -> TimeRange {
+    let step = if range.to - range.from <= 2 * 86_400_000 { 300_000 } else { 3_600_000 };
+    TimeRange { from: range.from.div_euclid(step) * step, to: range.to.div_euclid(step) * step + step }
+}
+
+async fn read_stats(st: &AppState, org: &str, range: &TimeRange) -> Result<CatalogStats, ApiError> {
+    let span = range.to - range.from;
+    let ch = st.ch(org);
     let current = ch
         .query(
             "SELECT MetricName AS name, toString(any(MetricType)) AS kind, uniqExact(SeriesId) AS series FROM otel.metrics_series \
              WHERE OrgId = {oc_org:String} AND LastSeen >= toStartOfHour(toDateTime(intDiv(?, 1000))) GROUP BY MetricName",
         )
-        .bind(req.range.from)
+        .bind(range.from)
         .fetch_all::<CountRow>();
     let previous = ch
         .query(&format!(
-            "SELECT MetricName AS name, uniqExact(SeriesId) AS series FROM {} WHERE OrgId = {{oc_org:String}} \
+            "SELECT MetricName AS name, uniq(SeriesId) AS series FROM {} WHERE OrgId = {{oc_org:String}} \
              AND Bucket >= toDateTime(intDiv(?, 1000)) AND Bucket < toDateTime(intDiv(?, 1000)) GROUP BY MetricName",
-            rollup_table(&req.range)
+            rollup_table(range)
         ))
-        .bind(req.range.from - span)
-        .bind(req.range.from)
+        .bind(range.from - span)
+        .bind(range.from)
         .fetch_all::<NameCount>();
-    let timeline = ch.query(&timeline_sql(&req.range, false)).bind(req.range.from).bind(req.range.to).fetch_all::<PointRow>();
+    let timeline = ch.query(&timeline_sql(range, false)).bind(range.from).bind(range.to).fetch_all::<PointRow>();
     let (current, previous, timeline, first) = tokio::try_join!(
         async { current.await.map_err(ApiError::from) },
         async { previous.await.map_err(ApiError::from) },
         async { timeline.await.map_err(ApiError::from) },
-        first_seen(&st, &org),
+        first_seen(st, org),
     )?;
-    Ok(Json(CatalogStats {
+    Ok(CatalogStats {
         metrics: merge_stats(current, previous, &first),
         timeline: timeline.into_iter().map(|p| VolumePoint { t: p.t, series: p.series }).collect(),
-    }))
+    })
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -334,6 +352,17 @@ async fn related(st: &AppState, org: &str, name: &str) -> Result<RelatedAssets, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_asked_within_a_bucket_share_one_read() {
+        let (hour, day) = (3_600_000, 86_400_000);
+        let month = |now: i64| whole_buckets(&TimeRange { from: now - 30 * day, to: now });
+        let (a, b) = (month(1000 * day + 60_000), month(1000 * day + 50 * 60_000));
+        assert_eq!((a.from, a.to), (b.from, b.to));
+        assert_eq!((a.from, a.to), (970 * day, 1000 * day + hour));
+        let short = whole_buckets(&TimeRange { from: 7 * hour + 1, to: 8 * hour + 1 });
+        assert_eq!((short.from, short.to), (7 * hour, 8 * hour + 300_000));
+    }
 
     #[test]
     fn stats_join_the_previous_period_and_first_submission_biggest_first() {

@@ -63,14 +63,16 @@ interface Form {
   hosts: string;
   /** The release branch of each repository sent ('': any); none: every repository. */
   repositories: Record<string, string>;
+  onlyFixable: boolean;
 }
 
-const scopeOf = (f: Pick<Form, 'hosts' | 'repositories'>): VantaScope => ({
+const scopeOf = (f: Pick<Form, 'hosts' | 'repositories' | 'onlyFixable'>): VantaScope => ({
   hosts: f.hosts
     .split('\n')
     .map((h) => h.trim())
     .filter(Boolean),
   repositories: Object.entries(f.repositories).map(([repository, branch]) => ({ repository, branch: branch.trim() })),
+  onlyFixable: f.onlyFixable,
 });
 
 export function VantaIntegrationPage() {
@@ -121,7 +123,7 @@ function Configure() {
   const save = useMutation({ mutationFn: (input: VantaInput) => saveVanta(input), onSuccess: refresh });
   const remove = useMutation({ mutationFn: deleteVanta, onSuccess: refresh });
   const sync = useMutation({ mutationFn: syncVanta, onSuccess: refresh });
-  const [form, setForm] = useState<Form>({ region: 'us', clientId: '', clientSecret: '', resourceIds: {}, hosts: '', repositories: {} });
+  const [form, setForm] = useState<Form>({ region: 'us', clientId: '', clientSecret: '', resourceIds: {}, hosts: '', repositories: {}, onlyFixable: false });
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
   const s = status.data;
   const saved = s?.connection ?? null;
@@ -137,6 +139,7 @@ function Configure() {
         resourceIds: { ...(s.connection?.resourceIds ?? {}) },
         hosts: (s.connection?.scope.hosts ?? []).join('\n'),
         repositories: Object.fromEntries((s.connection?.scope.repositories ?? []).map((r) => [r.repository ?? '', r.branch ?? ''])),
+        onlyFixable: s.connection?.scope.onlyFixable ?? false,
       });
       setLoadedAt(at);
     }
@@ -406,6 +409,10 @@ function ScopeStep({ form, set, isAdmin }: { form: Form; set: (patch: Partial<Fo
           </tbody>
         </table>
       )}
+      <label>
+        <input type="checkbox" checked={form.onlyFixable} onChange={(e) => set({ onlyFixable: e.target.checked })} disabled={!isAdmin} /> Send only vulnerabilities a fixed version exists for
+      </label>
+      {form.onlyFixable && <p className="muted">Vulnerabilities without a fix aren&apos;t sent: tell your auditor, who can&apos;t see that from Vanta.</p>}
       {all && <p className="muted">No repository chosen: all of them are sent.</p>}
       {p ? (
         <div className={p.vulnerabilities > p.limit || p.hosts === 0 ? 'rt-warning' : 'rt-note'} aria-live="polite">
@@ -450,9 +457,10 @@ function DataSent() {
       <h3>Vulnerabilities</h3>
       <p className="muted">
         Open vulnerabilities of hosts and container images (Cloud Security) and of libraries, per service and repository (Code Security), as <code>PackageVulnerability</code> resources of their{' '}
-        <code>VulnerableComponent</code> (sent first): package and version, severity on Vanta&apos;s 0–10 scale (the CVSS score, else the severity&apos;s lower bound), CVE, whether a fix exists and
-        the version to upgrade to. Muted and resolved ones aren&apos;t sent, so Vanta closes them. Only what the Configuration tab&apos;s scope covers is sent: hosts seen in the last 24 hours and the
-        images they run, services in production, and the chosen repositories&apos; release branches without development dependencies.
+        <code>VulnerableComponent</code> (sent first): package and version, severity on Vanta&apos;s 0–10 scale (the CVSS score within the severity&apos;s band; where Debian or Ubuntu rates a
+        vulnerability of its package itself, that rating decides and the description says so), CVE, whether a fix exists and the version to upgrade to. Muted and resolved ones aren&apos;t sent, so
+        Vanta closes them. Only what the Configuration tab&apos;s scope covers is sent: hosts seen in the last 24 hours and the images they run, services in production, and the chosen
+        repositories&apos; release branches without development dependencies.
       </p>
       <h3>Security findings</h3>
       <p className="muted">

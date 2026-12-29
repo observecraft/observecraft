@@ -53658,9 +53658,7 @@
           "software",
           "apps",
           "gpu",
-          "monitors",
-          "cpuPct",
-          "memPct"
+          "monitors"
         ],
         "properties": {
           "apps": {
@@ -53680,8 +53678,12 @@
             }
           },
           "cpuPct": {
-            "type": "number",
-            "format": "double"
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Null without a point in the last 5 minutes of the range: no data isn't an idle host."
           },
           "distro": {
             "type": [
@@ -53708,7 +53710,10 @@
             "type": "boolean"
           },
           "memPct": {
-            "type": "number",
+            "type": [
+              "number",
+              "null"
+            ],
             "format": "double"
           },
           "monitors": {
@@ -81929,6 +81934,11 @@
             },
             "description": "Host names (`*` wildcards) whose vulnerabilities and running images are sent; none: every host. The Datadog Agent\nends a Kubernetes node's name with its cluster's (`*-shop-prod`).",
             "default": []
+          },
+          "onlyFixable": {
+            "type": "boolean",
+            "description": "Leave out the vulnerabilities no version fixes yet.",
+            "default": false
           },
           "repositories": {
             "type": "array",

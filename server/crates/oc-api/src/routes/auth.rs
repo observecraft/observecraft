@@ -470,6 +470,67 @@ pub async fn ensure_instance_admin(st: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The account the first Postgres migrations create, so a new install has an admin before anyone signs in.
+const SEEDED_EMAIL: &str = "alex.morgan@example.com";
+/// The demo teams they create.
+const SEEDED_TEAMS: [&str; 5] = ["platform", "storefront", "checkout", "billing", "payments"];
+
+/// Removes the seeded admin, and the demo teams nothing uses, once the install has an admin of its own: an account
+/// nobody owns must not show among the members, nor in access reviews. Not with demo data (`OC_SEED_DEMO`), which acts
+/// as that user, nor after someone set its password.
+pub async fn retire_seeded_admin(st: &AppState) -> anyhow::Result<()> {
+    if st.config.seed_demo {
+        return Ok(());
+    }
+    if remove_seeded_admin(&st.postgres, &st.config.dev_org, &st.config.dev_user, SEEDED_EMAIL).await? {
+        tracing::info!("removed the seeded admin {SEEDED_EMAIL} and the unused demo teams: the install has its own admin");
+    }
+    Ok(())
+}
+
+async fn remove_seeded_admin(pg: &sqlx::PgPool, org: &str, user: &str, email: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pg.begin().await?;
+    let account: Option<Option<String>> = sqlx::query_scalar(
+        "DELETE FROM users u WHERE u.id::text = $2 AND u.org_id = $1 AND u.email = $3 \
+         AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = u.account_id AND a.password_hash IS NOT NULL) \
+         AND EXISTS (SELECT 1 FROM users o JOIN user_roles r ON r.user_id = o.id JOIN accounts a ON a.id = o.account_id WHERE o.org_id = $1 AND o.id <> u.id AND o.status = 'active' AND r.role_id = $1 || '-admin' \
+           AND (a.password_hash IS NOT NULL OR o.last_login_at IS NOT NULL)) RETURNING u.account_id::text",
+    )
+    .bind(org)
+    .bind(user)
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(account) = account else { return Ok(false) };
+    sqlx::query("DELETE FROM accounts a WHERE a.id::text = $1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.account_id = a.id)").bind(account).execute(&mut *tx).await?;
+    // Only with the account, once: a team created later under one of these names is someone's.
+    let lists = ["dashboards", "monitors", "incidents", "notebooks", "slos", "feature_flags"].map(|t| format!("AND NOT EXISTS (SELECT 1 FROM {t} x WHERE x.org_id = t.org_id AND t.handle = ANY(x.teams))"));
+    let columns = [
+        ("team_members", "handle"),
+        ("log_restriction_teams", "team_handle"),
+        ("on_call_team_routing", "team_handle"),
+        ("on_call_schedules", "team_handle"),
+        ("on_call_escalation_policies", "team_handle"),
+        ("service_metadata", "team"),
+        ("synthetic_tests", "team"),
+        ("synthetic_suites", "team"),
+        ("portal_actions", "owner_team"),
+        ("workflows", "owner_team"),
+    ]
+    .map(|(t, c)| format!("AND NOT EXISTS (SELECT 1 FROM {t} x WHERE x.org_id = t.org_id AND x.{c} = t.handle)"));
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM teams t WHERE t.org_id = $1 AND t.handle = ANY($2) AND t.name = initcap(t.handle) AND t.description = '' AND t.parent_handle IS NULL {} {}",
+        lists.join(" "),
+        columns.join(" ")
+    )))
+    .bind(org)
+    .bind(SEEDED_TEAMS.map(str::to_string).to_vec())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 // ================================================================ self-service security
 
 fn require_session(ctx: &AuthContext) -> Result<(), ApiError> {
@@ -772,4 +833,51 @@ pub async fn switch_org(State(st): State<AppState>, ctx: AuthContext, Json(req):
     ctx.audit(&st, "session.switched_org", &target.org_id, "").await;
     auth::audit(&st.postgres, &target.org_id, Some(&target.user_id), &ctx.name, "login.succeeded", "", &format!("switched from {}", ctx.org_id), ctx.ip.as_deref()).await;
     Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, auth::session_cookie(&st, &token))]).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The seeded admin goes once the install has its own admin, with the demo teams nothing uses; never before (nobody
+    /// could sign in), nor once someone gave it a password.
+    #[tokio::test]
+    async fn the_seeded_admin_goes_when_the_install_has_its_own() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let pg = &st.postgres;
+        let org = &crate::test_support::new_org(st, "seeded-admin").await;
+        sqlx::query("INSERT INTO roles (id, org_id, name, description, managed) VALUES ($1 || '-admin', $1, 'Admin', '', true) ON CONFLICT DO NOTHING").bind(org).execute(pg).await.unwrap();
+        let member = |email: String| async move {
+            let id: String = sqlx::query_scalar("INSERT INTO users (id, org_id, email, name, status) VALUES (gen_random_uuid(), $1, $2, 'Someone', 'active') RETURNING id::text").bind(org).bind(&email).fetch_one(pg).await.unwrap();
+            sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1::uuid, $2 || '-admin')").bind(&id).bind(org).execute(pg).await.unwrap();
+            id
+        };
+        let email = format!("seeded-{org}@example.com");
+        let seeded = member(email.clone()).await;
+        for team in ["storefront", "checkout", "billing"] {
+            sqlx::query("INSERT INTO teams (org_id, handle, name) VALUES ($1, $2, initcap($2))").bind(org).bind(team).execute(pg).await.unwrap();
+        }
+        sqlx::query("INSERT INTO monitors (org_id, name, type, query, definition, status, message, tags, teams, draft) VALUES ($1, 'Checkout errors', 'metric', 'avg:system.load.1{*}', '{}', 'nodata', '', '{}', '{checkout}', false)")
+            .bind(org)
+            .execute(pg)
+            .await
+            .unwrap();
+        assert!(!remove_seeded_admin(pg, org, &seeded, &email).await.unwrap(), "the only admin stays");
+        let own = member(format!("own-{org}@example.com")).await;
+        assert!(!remove_seeded_admin(pg, org, &seeded, &email).await.unwrap(), "an invited admin who never signed in doesn't count");
+        sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1::uuid").bind(&own).execute(pg).await.unwrap();
+        sqlx::query("UPDATE accounts SET password_hash = 'x' WHERE email = $1").bind(&email).execute(pg).await.unwrap();
+        assert!(!remove_seeded_admin(pg, org, &seeded, &email).await.unwrap(), "someone uses it");
+        sqlx::query("UPDATE accounts SET password_hash = NULL WHERE email = $1").bind(&email).execute(pg).await.unwrap();
+        assert!(remove_seeded_admin(pg, org, &seeded, &email).await.unwrap());
+        let left: Vec<String> = sqlx::query_scalar("SELECT handle FROM teams WHERE org_id = $1 ORDER BY 1").bind(org).fetch_all(pg).await.unwrap();
+        assert_eq!(left, ["checkout"], "a team a monitor names is kept");
+        let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts WHERE email = $1").bind(&email).fetch_one(pg).await.unwrap();
+        assert_eq!(accounts, 0);
+        assert!(!remove_seeded_admin(pg, org, &seeded, &email).await.unwrap(), "once");
+        // Seeds written for it afterwards have no author instead of failing.
+        let doc = serde_json::json!({ "title": "Overview", "layoutType": "ordered", "templateVariables": [], "widgets": [], "teams": [] });
+        crate::routes::dashboards::upsert_seed(pg, org, Some(&seeded), "seed-test", &doc).await.unwrap();
+    }
 }

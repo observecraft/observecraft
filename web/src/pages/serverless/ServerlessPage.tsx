@@ -303,7 +303,7 @@ function SidePanel({ page, params }: { page: ServerlessSearchPage | undefined; p
       </div>
       {teamsOpen && (
         <ul className="sls-team-list">
-          {teams.length === 0 && <li className="muted">No team tags on these functions.</li>}
+          {page && teams.length === 0 && <li className="muted">No team tags on these functions.</li>}
           {teams.map((t) => (
             <li key={t.value}>
               <label>

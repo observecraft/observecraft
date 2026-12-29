@@ -96,7 +96,7 @@ function matches(terms: Term[], row: Row, labels: [string, string], skip?: strin
 
 export async function networkFlows(req: FlowRequest): Promise<FlowPage> {
   const span = Math.max(1, req.range.to - req.range.from);
-  const stepMs = Math.max(30_000, Math.floor(span / 60 / 30_000) * 30_000);
+  const stepMs = Math.max(60_000, Math.floor(span / 60 / 60_000) * 60_000);
   const cg = req.clientGroupBy || 'service';
   const sg = req.serverGroupBy || 'service';
   const all = rows(req, stepMs);
@@ -190,7 +190,7 @@ const RESOLVER: Tags = { service: 'coredns', ip: '10.0.4.10', host: 'i-0a1b2c3d4
 
 export async function networkDns(req: DnsRequest): Promise<DnsPage> {
   const span = Math.max(1, req.range.to - req.range.from);
-  const stepMs = Math.max(30_000, Math.floor(span / 60 / 30_000) * 30_000);
+  const stepMs = Math.max(60_000, Math.floor(span / 60 / 60_000) * 60_000);
   const cg = req.clientGroupBy || 'service';
   const sg = req.serverGroupBy || 'dns_server';
   const terms = parseQuery(req.query ?? '');

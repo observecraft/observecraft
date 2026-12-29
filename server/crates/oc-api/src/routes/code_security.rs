@@ -27,6 +27,7 @@ use axum::body::Bytes;
 use axum::extract::{Multipart, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use futures::{FutureExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use utoipa::ToSchema;
@@ -42,6 +43,8 @@ const DAY_MS: i64 = 86_400_000;
 /// How long a package's OSV lookup stays fresh.
 const OSV_REFRESH_HOURS: i32 = 12;
 const OSV_BATCH: usize = 500;
+/// Advisories fetched at once: OSV takes about half a second for each.
+const OSV_FETCHES: usize = 8;
 const MAX_PAGE: usize = 200;
 
 fn now_ms() -> i64 {
@@ -297,11 +300,11 @@ pub(crate) struct AdvisoryWrite<'a>(pub &'a model::Advisory, pub &'a str);
 pub(crate) async fn store_advisory(pg: &sqlx::PgPool, AdvisoryWrite(a, source): AdvisoryWrite<'_>) -> Result<(), sqlx::Error> {
     let mut tx = pg.begin().await?;
     sqlx::query(
-        "INSERT INTO cs_advisories (id, aliases, summary, details, severity, score, vector, cwes, refs, published, modified, withdrawn, source, fetched_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, to_timestamp($10 / 1000.0), to_timestamp($11 / 1000.0), to_timestamp($12 / 1000.0), $13, now()) \
+        "INSERT INTO cs_advisories (id, aliases, summary, details, severity, score, vector, cwes, refs, published, modified, withdrawn, source, parser, fetched_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, to_timestamp($10 / 1000.0), to_timestamp($11 / 1000.0), to_timestamp($12 / 1000.0), $13, $14, now()) \
          ON CONFLICT (id) DO UPDATE SET aliases = EXCLUDED.aliases, summary = EXCLUDED.summary, details = EXCLUDED.details, severity = EXCLUDED.severity, \
          score = EXCLUDED.score, vector = EXCLUDED.vector, cwes = EXCLUDED.cwes, refs = EXCLUDED.refs, published = EXCLUDED.published, modified = EXCLUDED.modified, \
-         withdrawn = EXCLUDED.withdrawn, source = EXCLUDED.source, fetched_at = now()",
+         withdrawn = EXCLUDED.withdrawn, source = EXCLUDED.source, parser = EXCLUDED.parser, fetched_at = now()",
     )
     .bind(&a.id)
     .bind(&a.aliases)
@@ -316,8 +319,18 @@ pub(crate) async fn store_advisory(pg: &sqlx::PgPool, AdvisoryWrite(a, source): 
     .bind(a.modified.map(|t| t as f64))
     .bind(a.withdrawn.map(|t| t as f64))
     .bind(source)
+    .bind(model::OSV_PARSER)
     .execute(&mut *tx)
     .await?;
+    // The same packages and versions: its matches stand, only its text or severity changed.
+    let stored: Vec<(String, String, String, Vec<String>, String)> =
+        sqlx::query_as("SELECT ecosystem, package, ranges::text, versions, fixed FROM cs_advisory_packages WHERE advisory_id = $1").bind(&a.id).fetch_all(&mut *tx).await?;
+    let same = |p: &model::AdvisoryPackage| {
+        stored.iter().any(|(e, n, r, v, f)| *e == p.ecosystem && *n == p.package && *v == p.versions && *f == p.fixed && serde_json::from_str::<Value>(r).ok() == serde_json::to_value(&p.ranges).ok())
+    };
+    if stored.len() == a.packages.len() && a.packages.iter().all(same) {
+        return tx.commit().await;
+    }
     sqlx::query("DELETE FROM cs_advisory_packages WHERE advisory_id = $1").bind(&a.id).execute(&mut *tx).await?;
     for p in &a.packages {
         sqlx::query("INSERT INTO cs_advisory_packages (advisory_id, ecosystem, package, ranges, versions, fixed) VALUES ($1, $2, $3, $4::jsonb, $5, $6) ON CONFLICT DO NOTHING")
@@ -484,6 +497,18 @@ pub async fn run_vulnerability_matching(st: AppState) {
     }
 }
 
+/// Reads one advisory from OSV and stores it.
+async fn fetch_advisory(st: &AppState, base: &str, http: &reqwest::Client, id: String) -> (String, anyhow::Result<()>) {
+    let fetch = async {
+        let v: Value = http.get(format!("{base}/v1/vulns/{id}")).send().await?.error_for_status()?.json().await?;
+        let a = model::parse_osv(&v).ok_or_else(|| anyhow::anyhow!("not an OSV record"))?;
+        store_advisory(&st.postgres, AdvisoryWrite(&a, "osv")).await?;
+        anyhow::Ok(())
+    };
+    let result = fetch.await;
+    (id, result)
+}
+
 /// One pass of the OSV lookup: the packages some org uses that weren't looked up recently. Returns how
 /// many packages were due (0: none left). One advisory failing doesn't fail the pass: the packages it
 /// affects are looked up again in an hour, the others are checked.
@@ -512,39 +537,39 @@ async fn sync_osv(st: &AppState, base: &str, http: &reqwest::Client) -> anyhow::
     };
     // Advisories stored while distributions lost their release (`Debian` for `Debian:12`) are stored again.
     let known: Vec<(String, Option<i64>)> = sqlx::query_as(
-        "SELECT a.id, (EXTRACT(EPOCH FROM a.modified) * 1000)::bigint FROM cs_advisories a WHERE a.id = ANY($1) \
+        "SELECT a.id, (EXTRACT(EPOCH FROM a.modified) * 1000)::bigint FROM cs_advisories a WHERE a.id = ANY($1) AND (a.parser >= $3 OR a.id !~ '^(DEBIAN|UBUNTU)-') \
          AND NOT EXISTS (SELECT 1 FROM cs_advisory_packages p WHERE p.advisory_id = a.id AND p.ecosystem = ANY($2))",
     )
     .bind(ids.keys().cloned().collect::<Vec<_>>())
     .bind(model::DISTRO_ECOSYSTEMS.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    .bind(model::OSV_PARSER)
     .fetch_all(&st.postgres)
     .await?;
     let known: HashMap<String, Option<i64>> = known.into_iter().collect();
-    let (mut fetched, mut unchanged, mut failed) = (0, 0, 0);
+    let changed: Vec<String> = ids
+        .iter()
+        .filter(|(id, (modified, _))| {
+            let modified = chrono::DateTime::parse_from_rfc3339(modified).ok().map(|d| d.timestamp_millis());
+            !known.get(*id).is_some_and(|prev| prev.is_some() && *prev >= modified)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let unchanged = ids.len() - changed.len();
+    let fetches: Vec<_> = changed.into_iter().map(|id| fetch_advisory(st, base, http, id).boxed()).collect();
+    let mut results = futures::stream::iter(fetches).buffer_unordered(OSV_FETCHES);
+    let (mut fetched, mut failed) = (0, 0);
     let mut retry: HashSet<usize> = HashSet::new();
-    for (id, (modified, pkgs)) in &ids {
-        let modified = chrono::DateTime::parse_from_rfc3339(modified).ok().map(|d| d.timestamp_millis());
-        if let Some(prev) = known.get(id) {
-            if prev.is_some() && *prev >= modified {
-                unchanged += 1;
-                continue;
-            }
-        }
-        let fetch = async {
-            let v: Value = http.get(format!("{base}/v1/vulns/{id}")).send().await?.error_for_status()?.json().await?;
-            let a = model::parse_osv(&v).ok_or_else(|| anyhow::anyhow!("not an OSV record"))?;
-            store_advisory(&st.postgres, AdvisoryWrite(&a, "osv")).await?;
-            anyhow::Ok(())
-        };
-        match fetch.await {
+    while let Some((id, result)) = results.next().await {
+        match result {
             Ok(()) => fetched += 1,
             Err(e) => {
                 tracing::warn!(id, error = %e, "fetching an OSV advisory failed");
                 failed += 1;
-                retry.extend(pkgs.iter().copied());
+                retry.extend(ids[&id].1.iter().copied());
             }
         }
     }
+    drop(results);
     let failed_pkg = |k: &usize| retry.contains(k);
     let again: Vec<&(String, String)> = queried.iter().enumerate().filter(|(k, _)| failed_pkg(k)).map(|(_, p)| *p).collect();
     let ok: Vec<&(String, String)> =
@@ -719,6 +744,7 @@ pub(crate) struct DependencyFinding {
     pub first_seen: i64,
     pub last_seen: i64,
     pub resolved: bool,
+    pub dev: bool,
 }
 
 /// How strongly a status holds when two sources report the same finding: a mute (a decision) over open over resolved.
@@ -759,7 +785,7 @@ pub(crate) fn merge_dependency_findings(list: &mut BTreeMap<String, LibraryVulne
             v.package == r.package && v.version == r.version && (r.ecosystem.is_empty() || v.ecosystem == r.ecosystem) && (ids.contains(&v.advisory_id.as_str()) || v.aliases.iter().any(|a| ids.contains(&a.as_str())))
         });
         let theirs = upstream_status(r.resolved, &r.upstream_state);
-        let occurrence = Occurrence { source: r.source.clone(), service: String::new(), env: String::new(), repository: r.repository.clone(), branch: r.branch.clone(), file: r.file.clone(), dev: false, resolved: r.resolved, first_seen: r.first_seen, last_seen: r.last_seen };
+        let occurrence = Occurrence { source: r.source.clone(), service: String::new(), env: String::new(), repository: r.repository.clone(), branch: r.branch.clone(), file: r.file.clone(), dev: r.dev, resolved: r.resolved, first_seen: r.first_seen, last_seen: r.last_seen };
         let v = match found {
             Some(v) => {
                 let triaged = triage.contains_key(&format!("vuln:{}:{}:{}", v.advisory_id, v.ecosystem, v.package));
@@ -817,6 +843,53 @@ pub(crate) fn merge_dependency_findings(list: &mut BTreeMap<String, LibraryVulne
     }
 }
 
+/// One vulnerability per package version and CVE: databases file the same one under their own ids (GHSA, PYSEC, GO,
+/// RUSTSEC), and each would count. The record that says most is kept, GitHub's over another as good, with where every
+/// one of them was found.
+pub(crate) fn merge_same_vulnerability(list: Vec<LibraryVulnerability>) -> Vec<LibraryVulnerability> {
+    let quality = |v: &LibraryVulnerability| (v.severity != "unknown", v.score.is_some(), v.fixed.is_some(), v.advisory_id.starts_with("GHSA-"));
+    let add = |into: &mut Vec<String>, from: &[String]| from.iter().for_each(|x| if !into.contains(x) { into.push(x.clone()) });
+    let mut out: Vec<LibraryVulnerability> = Vec::with_capacity(list.len());
+    let mut at: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for mut v in list {
+        let id = v.cve.clone().unwrap_or_else(|| v.advisory_id.clone());
+        let i = *at.entry((id, v.ecosystem.clone(), v.package.clone(), v.version.clone())).or_insert(out.len());
+        let Some(kept) = out.get_mut(i) else {
+            out.push(v);
+            continue;
+        };
+        if quality(&v) > quality(kept) {
+            std::mem::swap(kept, &mut v);
+        }
+        if v.advisory_id != kept.advisory_id {
+            add(&mut kept.aliases, std::slice::from_ref(&v.advisory_id));
+        }
+        add(&mut kept.aliases, &v.aliases);
+        kept.aliases.retain(|a| *a != kept.advisory_id);
+        add(&mut kept.services, &v.services);
+        add(&mut kept.repositories, &v.repositories);
+        add(&mut kept.envs, &v.envs);
+        add(&mut kept.sources, &v.sources);
+        kept.in_production |= v.in_production;
+        kept.direct = kept.direct.or(v.direct);
+        kept.fixed = kept.fixed.take().or(v.fixed);
+        kept.first_seen = kept.first_seen.min(v.first_seen);
+        kept.last_seen = kept.last_seen.max(v.last_seen);
+        if kept.url.is_empty() {
+            kept.url = v.url;
+        }
+        if status_rank(&v.status) > status_rank(&kept.status) {
+            (kept.status, kept.status_reason) = (v.status, v.status_reason);
+        }
+        for o in v.occurrences {
+            if !kept.occurrences.iter().any(|k| (&k.source, &k.service, &k.env, &k.repository, &k.branch, &k.file) == (&o.source, &o.service, &o.env, &o.repository, &o.branch, &o.file)) {
+                kept.occurrences.push(o);
+            }
+        }
+    }
+    out
+}
+
 #[derive(sqlx::FromRow)]
 struct MatchRow {
     source: String,
@@ -837,6 +910,7 @@ struct MatchRow {
     fixed: Option<String>,
     aliases: Vec<String>,
     summary: String,
+    details: String,
     severity: String,
     score: Option<f32>,
     cwes: Vec<String>,
@@ -852,7 +926,7 @@ pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<
     let rows: Vec<MatchRow> = sqlx::query_as(
         "SELECT l.source, l.ecosystem, l.name, l.version, l.service, l.env, l.repository, l.branch, l.language, l.file, l.direct, l.dev, \
          (EXTRACT(EPOCH FROM l.first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM l.last_seen) * 1000)::bigint AS last_seen, \
-         m.advisory_id, m.fixed, a.aliases, a.summary, a.severity, a.score, a.cwes \
+         m.advisory_id, m.fixed, a.aliases, a.summary, left(a.details, 400) AS details, a.severity, a.score, a.cwes \
          FROM cs_libraries l JOIN cs_version_matches m ON m.ecosystem = l.ecosystem AND m.package = l.name AND m.version = l.version \
          JOIN cs_advisories a ON a.id = m.advisory_id WHERE l.org_id = $1 AND a.withdrawn IS NULL",
     )
@@ -868,7 +942,7 @@ pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<
             key,
             cve: model::cve_of(&r.advisory_id, &r.aliases),
             aliases: r.aliases.clone(),
-            title: if r.summary.is_empty() { r.advisory_id.clone() } else { r.summary.clone() },
+            title: model::vulnerability_title(&r.summary, &r.details, &r.name, model::cve_of(&r.advisory_id, &r.aliases).as_deref(), &r.advisory_id),
             severity: r.severity.clone(),
             score: r.score.map(|s| (s as f64 * 10.0).round() / 10.0),
             cwes: r.cwes.clone(),
@@ -913,14 +987,14 @@ pub(crate) async fn library_vulnerabilities(st: &AppState, org: &str) -> Result<
     }
     let found: Vec<DependencyFinding> = sqlx::query_as(
         "SELECT source, repository, branch, ecosystem, package, version, file, advisory_id, aliases, title, severity, cwes, fixed, url, upstream_state, upstream_reason, \
-         (EXTRACT(EPOCH FROM first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM last_seen) * 1000)::bigint AS last_seen, resolved_at IS NOT NULL AS resolved \
+         (EXTRACT(EPOCH FROM first_seen) * 1000)::bigint AS first_seen, (EXTRACT(EPOCH FROM last_seen) * 1000)::bigint AS last_seen, resolved_at IS NOT NULL AS resolved, dev \
          FROM cs_dependency_findings WHERE org_id = $1",
     )
     .bind(org)
     .fetch_all(&st.postgres)
     .await?;
     merge_dependency_findings(&mut out, found, &triage);
-    let mut list: Vec<LibraryVulnerability> = out.into_values().collect();
+    let mut list = merge_same_vulnerability(out.into_values().collect());
     list.sort_by(|a, b| {
         model::severity_rank(&b.severity)
             .cmp(&model::severity_rank(&a.severity))
@@ -1945,7 +2019,7 @@ pub async fn setup(State(st): State<AppState>, OrgId(org): OrgId) -> ApiResult<C
     let (runtime, static_repos, code_repos): (i64, i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(DISTINCT service) FROM cs_libraries WHERE org_id = $1 AND source = 'runtime'), \
          (SELECT count(DISTINCT repository) FROM cs_libraries WHERE org_id = $1 AND source <> 'runtime'), \
-         (SELECT count(DISTINCT repository) FROM cs_scans WHERE org_id = $1 AND kind = 'sarif')",
+         (SELECT count(*) FROM (SELECT repository FROM cs_scans WHERE org_id = $1 AND kind = 'sarif' UNION SELECT repository FROM cs_findings WHERE org_id = $1 AND source = 'gitlab') r)",
     )
     .bind(&org)
     .fetch_one(&st.postgres)
@@ -2228,8 +2302,33 @@ mod tests {
         store_sarif(&s.st, &s.org, &pr, &report("rule-c")).await.unwrap();
         let prs = static_findings(&s.st, &s.org, None, true).await.unwrap();
         assert_eq!(prs.iter().map(|f| f.rule_id.as_str()).collect::<Vec<_>>(), vec!["rule-c"]);
+        // Read again with another severity, its matches stand; with other ranges, they are computed again.
+        let matches = || async { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM cs_version_matches WHERE advisory_id = 'OCSA-TEST-0001'").fetch_one(&s.st.postgres).await.unwrap() };
+        let mut again = adv.clone();
+        again.severity = "low".into();
+        store_advisory(&s.st.postgres, AdvisoryWrite(&again, "demo")).await.unwrap();
+        assert_eq!(matches().await, 1);
+        again.packages[0].ranges[0].fixed = "1.3.0".into();
+        store_advisory(&s.st.postgres, AdvisoryWrite(&again, "demo")).await.unwrap();
+        assert_eq!(matches().await, 0);
         // Advisories are shared by every org of the database: leave none behind.
         sqlx::query("DELETE FROM cs_advisories WHERE id = 'OCSA-TEST-0001'").execute(&s.st.postgres).await.unwrap();
+    }
+
+    #[test]
+    fn databases_records_of_one_vulnerability_are_merged() {
+        let v = |id: &str, severity: &str, repository: &str| LibraryVulnerability {
+            key: id.into(), advisory_id: id.into(), cve: Some("CVE-2026-1001".into()), aliases: vec!["CVE-2026-1001".into()], title: id.into(), severity: severity.into(), score: None, cwes: vec![],
+            ecosystem: "Go".into(), language: "go".into(), package: "example.com/mux".into(), version: "1.0.0".into(), fixed: None, services: vec![], repositories: vec![repository.into()], envs: vec![],
+            in_production: false, direct: None, first_seen: 5, last_seen: 9, status: "open".into(), status_reason: String::new(), sources: vec![], url: String::new(),
+            occurrences: vec![Occurrence { source: "gitlab".into(), service: String::new(), env: String::new(), repository: repository.into(), branch: "main".into(), file: "go.mod".into(), dev: false, resolved: false, first_seen: 5, last_seen: 9 }],
+        };
+        let other = LibraryVulnerability { version: "1.1.0".into(), ..v("GHSA-1", "high", "example-org/shop") };
+        let merged = merge_same_vulnerability(vec![v("GO-2026-1", "unknown", "example-org/shop"), v("GHSA-1", "high", "example-org/storefront"), other]);
+        assert_eq!(merged.len(), 2, "another version is another one");
+        assert_eq!((merged[0].advisory_id.as_str(), merged[0].severity.as_str(), merged[0].occurrences.len()), ("GHSA-1", "high", 2));
+        assert_eq!(merged[0].aliases, ["CVE-2026-1001", "GO-2026-1"]);
+        assert_eq!(merged[0].repositories, ["example-org/storefront", "example-org/shop"]);
     }
 
     fn finding(id: &str, source: &str, rule: &str, line: i32) -> StaticFinding {

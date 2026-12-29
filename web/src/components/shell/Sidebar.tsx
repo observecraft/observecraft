@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import { CircleHelp, LifeBuoy, Menu as MenuIcon, Minus, PanelLeftOpen, Plus, X } from 'lucide-react';
-import { NAV_FOOTER, NAV_SECTIONS, QUICK_CREATE, type NavItem } from './navMenus';
+import { SIDEBAR_FOOTER, SIDEBAR_SECTIONS, QUICK_CREATE, type NavItem } from './navMenus';
 import './shell.css';
 
 /** expanded: icons + labels · rail: icons only · hidden: no sidebar, a menu button in the top bar brings it back. */
@@ -118,13 +118,13 @@ export function Sidebar({ mode, setMode }: { mode: NavMode; setMode: (m: NavMode
         )}
       </div>
       <div className="sidebar-scroll" onScroll={() => setOpen(null)}>
-        {NAV_SECTIONS.map((section, i) => (
+        {SIDEBAR_SECTIONS.map((section, i) => (
           <div className="nav-section" key={i}>
             {section.map(item)}
           </div>
         ))}
       </div>
-      <div className="nav-section nav-footer">{NAV_FOOTER.map(item)}</div>
+      <div className="nav-section nav-footer">{SIDEBAR_FOOTER.map(item)}</div>
       <div className="sidebar-bottom">
         {!rail && (
           <button>

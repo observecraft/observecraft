@@ -167,9 +167,12 @@ struct PeerAgg {
 #[derive(clickhouse::Row, Deserialize)]
 struct VersionSeen {
     service: String,
-    version: String,
     first_seen: i64,
+    last_seen: i64,
 }
+
+/// How far back a service's last deployment is looked for.
+const DEPLOY_DAYS: i64 = 7;
 
 async fn instrumented_services(st: &AppState, org: &str, range: TimeRange) -> Result<HashSet<String>, ApiError> {
     #[derive(clickhouse::Row, Deserialize)]
@@ -225,18 +228,16 @@ pub async fn services(State(st): State<AppState>, OrgId(org): OrgId, Json(req): 
         &params,
     );
     let deploy_q = st.ch(&org).query(&format!(
-        "SELECT toString(ServiceName) AS service, ResourceAttributes['service.version'] AS version, toInt64(toUnixTimestamp64Milli(min(Timestamp))) AS first_seen \
-         FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL 7 DAY AND {ENTRY} GROUP BY service, version"
+        "SELECT toString(ServiceName) AS service, toInt64(toUnixTimestamp64Milli(min(FirstSeen))) AS first_seen, toInt64(toUnixTimestamp64Milli(max(LastSeen))) AS last_seen \
+         FROM otel.service_versions WHERE OrgId = {{oc_org:String}} AND Hour >= toStartOfHour(now() - INTERVAL {DEPLOY_DAYS} DAY) AND Version != '' GROUP BY service, Version"
     ));
     let (entries, peers, versions) = tokio::try_join!(entry_q.fetch_all::<EntryAgg>(), peer_q.fetch_all::<PeerAgg>(), deploy_q.fetch_all::<VersionSeen>())?;
 
-    let mut latest: HashMap<String, (String, i64)> = HashMap::new();
+    let mut seen: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
     for v in versions {
-        let e = latest.entry(v.service.clone()).or_insert((v.version.clone(), v.first_seen));
-        if v.first_seen > e.1 {
-            *e = (v.version, v.first_seen);
-        }
+        seen.entry(v.service).or_default().push((v.first_seen, v.last_seen));
     }
+    let window_start = chrono::Utc::now().timestamp_millis() - DEPLOY_DAYS * 86_400_000;
 
     let known: HashSet<String> = entries.iter().map(|e| e.service.clone()).collect();
     let mut out: Vec<ServiceStats> = entries
@@ -245,7 +246,7 @@ pub async fn services(State(st): State<AppState>, OrgId(org): OrgId, Json(req): 
             kind: if e.web == 1 { ServiceKind::Web } else { ServiceKind::Worker },
             language: (!e.lang.is_empty()).then_some(e.lang),
             version: (!e.version.is_empty()).then_some(e.version),
-            last_deploy: latest.get(&e.service).map(|v| v.1),
+            last_deploy: seen.get(&e.service).and_then(|versions| super::portal_home::last_deploy(None, versions, window_start)),
             req_per_sec: e.hits as f64 / secs,
             error_rate: rate(e.errors, e.hits),
             requests: e.hits,
@@ -1474,6 +1475,28 @@ mod tests {
         assert_eq!(f.envs.len(), 2);
         assert_eq!((f.envs[0].env.as_str(), f.envs[0].req_per_sec.map(|r| (r * 100.0).round() / 100.0)), ("prod", Some(0.2)));
         assert_eq!((f.envs[1].env.as_str(), f.envs[1].req_per_sec), ("staging", None));
+    }
+
+    /// Last Deploy is when the newest version started, not when the look-back began for a version that never changed.
+    #[tokio::test]
+    async fn last_deploy_is_a_version_change() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        const DAY: i64 = 86_400_000;
+        let old: &[(&str, &str)] = &[("service.version", "1.4.1")];
+        let new: &[(&str, &str)] = &[("service.version", "1.4.2")];
+        let listed = |org: String| async move {
+            let Json(list) = services(State(st.clone()), OrgId(org), Json(ApmRequest { range: range(), env: None, query: String::new() })).await.unwrap();
+            list.into_iter().find(|s| s.service == "storefront-api").expect("the service").last_deploy
+        };
+        let steady = crate::test_support::new_org(st, "apm-steady").await;
+        entries(st, &steady, &[("prod", 7 * DAY - 3_600_000, 1, old), ("prod", 60_000, 2, old)]).await;
+        assert_eq!(listed(steady).await, None);
+
+        let deployed = crate::test_support::new_org(st, "apm-deployed").await;
+        entries(st, &deployed, &[("prod", 5 * DAY, 1, old), ("prod", 2 * DAY, 1, new), ("prod", 60_000, 2, new)]).await;
+        let ago = chrono::Utc::now().timestamp_millis() - listed(deployed).await.expect("a deployment");
+        assert!((ago - 2 * DAY).abs() < 60_000, "{ago}");
     }
 
     #[test]

@@ -169,6 +169,11 @@ pub fn commit_path(project_id: u64, sha: &str) -> Option<String> {
     (!sha.is_empty() && sha.len() <= 64 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("/projects/{project_id}/repository/commits/{sha}"))
 }
 
+/// A repository file (base64 in `content`) on a branch.
+pub fn file_path(project_id: u64, file: &str, branch: &str) -> String {
+    format!("/projects/{project_id}/repository/files/{}?ref={}", enc(file), enc(if branch.is_empty() { "HEAD" } else { branch }))
+}
+
 /// A project's dependency list (GitLab Ultimate's Dependencies API: name, version, package manager, file).
 pub fn dependencies_path(project_id: u64, page: usize) -> String {
     format!("/projects/{project_id}/dependencies?per_page={PER_PAGE}&page={page}")

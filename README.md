@@ -372,7 +372,7 @@ starts `OC_LOG_INGEST_HANDOVER_MINUTES`, 30, before the newest log Vector stored
 | `OC_INSTANCE_ADMIN_EMAIL` | — | Account that creates and manages organizations (becomes an admin of the install's org) |
 | `OC_RETENTION_LOGS_DAYS` / `_TRACES_DAYS` | `15` / `15` | Defaults for a new org's first log index and its span retention (orgs change them in *Log Indexes* / *Data Retention*) |
 | `OC_RETENTION_LOGS_MAX_DAYS` / `_TRACES_MAX_DAYS` | `365` / `90` | Most the instance admin can grant an org (*Instance Admin → Retention limits*) |
-| `OC_RETENTION_METRICS_DAYS` / `_CI_DAYS` | `30` / `30` | Install-wide metric and CI retention |
+| `OC_RETENTION_METRICS_DAYS` / `_CI_DAYS` / `_PROFILES_DAYS` | `30` / `30` / `3` | Install-wide metric, CI and profile retention |
 | `OC_RAW_LOGS_HOURS` | `72` | Every log stays this long unindexed, as the source of archives |
 | `OC_LOGPROC_ADDR` / `OC_INTERNAL_TOKEN` | `0.0.0.0:8090` / — | Internal listener: the log indexer Vector posts to (`OC_LOG_INGEST=vector`), and the server's own metrics (`GET /metrics`, Prometheus text: `oc_cache_*`). Keep it off the public network; the token is optional |
 | `OC_SMTP_URL` / `OC_SMTP_FROM` | — | SMTP server for ObserveCraft's emails (`smtps://user:pass@host:465`): monitors, On-Call, reports, verification. HTML and text, with the logo and graphs attached inline (no image is fetched from the install) |
@@ -390,7 +390,7 @@ starts `OC_LOG_INGEST_HANDOVER_MINUTES`, 30, before the newest log Vector stored
 | `OC_POSTURE_SCAN_INTERVAL_HOURS` | `24` | Hours between two Prowler scans of a cloud account |
 | `OC_KEV_URL` | CISA's catalog | Known Exploited Vulnerabilities JSON the Security research feed reads every six hours (`off` without internet access) |
 | `OC_SELF_MONITORING` | `true` | ObserveCraft monitoring itself: every minute one server writes `observecraft.*` metrics (ClickHouse disks, parts and freshness, the log ingester's Kafka lag, Postgres, jobs, cost, each organization's usage) into the operator's organization, with the *ObserveCraft Overview* dashboard and recommended monitors there; see [Monitoring ObserveCraft itself](#monitoring-observecraft-itself) |
-| `OC_SELF_MONITORING_ORG` / `OC_SELF_MONITORING_NOTIFY` | first instance admin's org / — | The operator's organization; the handles its recommended monitors notify (`@slack-ops @ops@example.com`) |
+| `OC_SELF_MONITORING_ORG` / `OC_SELF_MONITORING_NOTIFY` | first instance admin's org / instance admins | The operator's organization; the handles its recommended monitors notify (`@slack-ops @ops@example.com`) |
 | `OC_HEARTBEAT_URL` | — | Called every minute while Postgres and ClickHouse answer (e.g. a healthchecks.io check), so a service outside alerts when ObserveCraft is down |
 | `OC_SELF_MONITORING_NAMESPACE` / `OC_SELF_MONITORING_STORAGE_GB_MONTH` | `observecraft` / `0.08` | Kubernetes namespace of the install (its containers' cost, from the Datadog Agent's `container.*`); USD per GB-month of disk |
 | `OC_SEED_DEMO` | `true` | Fictional demo users, teams, monitors and incidents, a demo ingest key and archive. **Set `false` in production.** |

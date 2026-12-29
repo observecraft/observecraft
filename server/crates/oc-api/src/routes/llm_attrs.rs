@@ -87,11 +87,12 @@ pub fn first_sql(keys: &[&str]) -> String {
 
 /// The span is an LLM span: it carries a marker key, or Datadog's `span.type:llm`. Keys are matched by presence
 /// (`mapContains`), which the bloom filter index on the attributes' keys answers per granule: LLM spans are a fraction
-/// of a percent of all spans, and a value check (`!= ''`) would read every span's attributes.
+/// of a percent of all spans, and a value check (`!= ''`) would read every span's attributes. `IsLlm` is the same
+/// condition stored with the span (ClickHouse migration 0025): within a granule only LLM spans' attributes are read.
 pub fn is_llm_sql() -> String {
     let mut parts: Vec<String> = MARKER_KEYS.iter().map(|k| format!("mapContains(SpanAttributes, '{k}')")).collect();
     parts.push(format!("{} = 'llm'", attr("span.type")));
-    format!("({})", parts.join(" OR "))
+    format!("IsLlm AND ({})", parts.join(" OR "))
 }
 
 /// The span carries an evaluation result (an event or the attributes of an evaluator span).
@@ -639,6 +640,9 @@ mod tests {
         for k in MARKER_KEYS {
             assert!(is_llm_sql().contains(&format!("mapContains(SpanAttributes, '{k}')")), "{k}");
         }
+        let flag = include_str!("../../../../migrations/clickhouse/0025_llm_span_flag.sql");
+        let stored = is_llm_sql().trim_start_matches("IsLlm AND (").trim_end_matches(')').to_string();
+        assert_eq!(flag.matches(&format!("MATERIALIZED {stored};")).count(), 2, "the stored flag is the same condition: a new marker key needs a new migration");
         assert!(!is_llm_sql().contains("!= ''"), "a value check keeps the index from skipping granules");
         assert!(input_tokens_sql().contains("JSONExtractFloat(SpanAttributes['_ml_obs.metrics'], 'input_tokens')"));
     }

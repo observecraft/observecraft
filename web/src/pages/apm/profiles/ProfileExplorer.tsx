@@ -484,7 +484,7 @@ export function ProfileExplorer() {
               <LanguageMark language={i.language} size={15} /> {i.title}
             </button>
           ))}
-          {shownInsights.length === 0 && <span className="muted">No insights for review.</span>}
+          {insights.data && shownInsights.length === 0 && <span className="muted">No insights for review.</span>}
         </aside>
       </div>
 

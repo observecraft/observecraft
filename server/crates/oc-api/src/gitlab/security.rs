@@ -18,14 +18,17 @@
 //!   is when a finding was last detected. A complete import resolves the project's GitLab findings it no longer
 //!   lists.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 
 use super::api::{self, GitlabApi, GitlabError, PER_PAGE};
+use super::lockfiles;
 use super::crawler::{connection, discover, issue, scope_project_id, Connection};
 use crate::cloud::jobs::{self, CrawlIssue, Crawler, JobKey, Outcome};
 use crate::routes::code_security_model::{self as model, Library};
@@ -41,6 +44,9 @@ pub const PAGE_SIZE: usize = 50;
 pub const MAX_PAGES: usize = 80;
 /// Pages of the dependency list read per import.
 const MAX_DEPENDENCY_PAGES: usize = 10;
+
+/// Lockfiles read per project.
+const MAX_LOCKFILES: usize = 20;
 
 /// GitLab's GraphQL query: the project, its default branch and a page of its vulnerabilities, every state.
 pub const VULNERABILITIES_QUERY: &str = "query($fullPath: ID!, $first: Int!, $after: String) { project(fullPath: $fullPath) { id fullPath webUrl repository { rootRef } \
@@ -104,6 +110,8 @@ pub struct GitlabVuln {
     pub fixed: String,
     pub detected_at: Option<i64>,
     pub resolved_at: Option<i64>,
+    /// A dependency only development, tests or documentation need.
+    pub dev: bool,
 }
 
 impl GitlabVuln {
@@ -262,6 +270,7 @@ pub fn parse_vulnerability(n: &Value) -> Option<GitlabVuln> {
         resolved_at,
         external_id,
         tool,
+        dev: false,
     })
 }
 
@@ -312,7 +321,8 @@ pub async fn import_project(api: &dyn GitlabApi, conn: &Connection, project_id: 
             out.project = project;
         }
         for v in vulns {
-            if matches!(v.kind, "sast" | "iac" | "secret" | "dependency") {
+            // Findings in installed third-party packages (a cached package store) aren't the repository's.
+            if matches!(v.kind, "sast" | "iac" | "secret" | "dependency") && !(v.kind != "dependency" && model::is_vendored(&v.file)) {
                 out.vulns.push(v);
             } else {
                 out.skipped += 1;
@@ -327,7 +337,36 @@ pub async fn import_project(api: &dyn GitlabApi, conn: &Connection, project_id: 
         }
     }
     out.libraries = libraries(api, conn, project_id, &out.vulns).await?;
+    mark_development(api, conn, project_id, &mut out).await?;
     Ok(out)
+}
+
+/// Marks what never ships: dependencies of tests, examples and documentation, and those the lockfile on the default
+/// branch installs for development only ([`lockfiles`]). A lockfile that can't be read marks nothing.
+async fn mark_development(api: &dyn GitlabApi, conn: &Connection, project_id: u64, imp: &mut ProjectImport) -> Result<(), GitlabError> {
+    let mut runtime: HashMap<String, Option<HashSet<lockfiles::Package>>> = HashMap::new();
+    let files: HashSet<String> = imp.vulns.iter().filter(|v| v.kind == "dependency").map(|v| v.file.clone()).chain(imp.libraries.iter().map(|l| l.file.clone())).filter(|f| lockfiles::is_known(f)).collect();
+    for file in files.into_iter().take(MAX_LOCKFILES) {
+        let read = match api.get(&conn.base_url, &conn.token, &api::file_path(project_id, &file, &imp.project.default_branch)).await {
+            Ok(v) => v["content"].as_str().and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok()).and_then(|b| String::from_utf8(b).ok()),
+            Err(e @ GitlabError::Throttled(_)) => return Err(e),
+            Err(e) => {
+                tracing::debug!(project = %imp.project.path, file, error = e.message(), "a lockfile could not be read: its development dependencies aren't told apart");
+                None
+            }
+        };
+        runtime.insert(file.clone(), read.and_then(|text| lockfiles::runtime_packages(&file, &text)));
+    }
+    let dev = |file: &str, eco: &str, name: &str, version: &str| {
+        model::is_support_file(file) || runtime.get(file).and_then(Option::as_ref).is_some_and(|r| !r.contains(&(model::normalize_name(eco, name), version.to_string())))
+    };
+    for v in imp.vulns.iter_mut().filter(|v| v.kind == "dependency") {
+        v.dev = dev(&v.file, &v.ecosystem, &v.package, &v.version);
+    }
+    for l in &mut imp.libraries {
+        l.dev = dev(&l.file, &l.ecosystem, &l.name, &l.version);
+    }
+    Ok(())
 }
 
 /// The project's libraries: GitLab's dependency list (Ultimate; skipped when GitLab refuses it) and the packages
@@ -375,13 +414,13 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
             dependency_ids.push(id.clone());
             sqlx::query(
                 "INSERT INTO cs_dependency_findings (org_id, id, source, external_id, tool, repository, branch, ecosystem, package, version, file, advisory_id, aliases, title, description, \
-                 severity, cwes, solution, fixed, url, upstream_state, upstream_reason, first_seen, resolved_at) \
-                 VALUES ($1, $2, 'gitlab', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, COALESCE(to_timestamp($22::double precision / 1000), now()), \
+                 severity, cwes, solution, fixed, url, upstream_state, upstream_reason, dev, first_seen, resolved_at) \
+                 VALUES ($1, $2, 'gitlab', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $24, COALESCE(to_timestamp($22::double precision / 1000), now()), \
                  CASE WHEN $23::double precision IS NULL THEN NULL WHEN $23 > 0 THEN to_timestamp($23 / 1000) ELSE now() END) \
                  ON CONFLICT (org_id, id) DO UPDATE SET tool = EXCLUDED.tool, repository = EXCLUDED.repository, branch = EXCLUDED.branch, ecosystem = EXCLUDED.ecosystem, \
                  package = EXCLUDED.package, version = EXCLUDED.version, file = EXCLUDED.file, advisory_id = EXCLUDED.advisory_id, aliases = EXCLUDED.aliases, title = EXCLUDED.title, \
                  description = EXCLUDED.description, severity = EXCLUDED.severity, cwes = EXCLUDED.cwes, solution = EXCLUDED.solution, fixed = EXCLUDED.fixed, url = EXCLUDED.url, \
-                 upstream_state = EXCLUDED.upstream_state, upstream_reason = EXCLUDED.upstream_reason, \
+                 upstream_state = EXCLUDED.upstream_state, upstream_reason = EXCLUDED.upstream_reason, dev = EXCLUDED.dev, \
                  last_seen = CASE WHEN EXCLUDED.resolved_at IS NULL THEN now() ELSE cs_dependency_findings.last_seen END, \
                  resolved_at = CASE WHEN EXCLUDED.resolved_at IS NULL THEN NULL ELSE COALESCE(cs_dependency_findings.resolved_at, EXCLUDED.resolved_at) END",
             )
@@ -408,6 +447,7 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
             .bind(&v.reason)
             .bind(v.detected_at.map(|t| t as f64))
             .bind(resolved)
+            .bind(v.dev)
             .execute(&mut *tx)
             .await?;
             continue;
@@ -478,8 +518,8 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
     }
     for l in &imp.libraries {
         sqlx::query(
-            "INSERT INTO cs_libraries (org_id, source, ecosystem, name, version, repository, language, branch, file, licenses) VALUES ($1, 'gitlab', $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT (org_id, source, ecosystem, name, version, service, env, repository) DO UPDATE SET last_seen = now(), branch = EXCLUDED.branch, \
+            "INSERT INTO cs_libraries (org_id, source, ecosystem, name, version, repository, language, branch, file, licenses, dev) VALUES ($1, 'gitlab', $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (org_id, source, ecosystem, name, version, service, env, repository) DO UPDATE SET last_seen = now(), branch = EXCLUDED.branch, dev = EXCLUDED.dev, \
              file = CASE WHEN EXCLUDED.file = '' THEN cs_libraries.file ELSE EXCLUDED.file END, licenses = CASE WHEN cardinality(EXCLUDED.licenses) = 0 THEN cs_libraries.licenses ELSE EXCLUDED.licenses END",
         )
         .bind(org)
@@ -491,6 +531,7 @@ pub async fn store_import(st: &AppState, org: &str, base_url: &str, imp: &Projec
         .bind(branch)
         .bind(&l.file)
         .bind(&l.licenses)
+        .bind(l.dev)
         .execute(&mut *tx)
         .await?;
     }
@@ -759,6 +800,22 @@ mod tests {
         let names: Vec<(&str, &str)> = imp.libraries.iter().map(|l| (l.ecosystem.as_str(), l.name.as_str())).collect();
         assert_eq!(names, vec![("npm", "example-merge"), ("npm", "example-router"), ("PyPI", "example-http")]);
         assert_eq!(imp.libraries[0].licenses, vec!["MIT"]);
+        assert!(imp.libraries.iter().all(|l| !l.dev), "no lockfile read: nothing is known to be for development");
+    }
+
+    #[tokio::test]
+    async fn development_dependencies_are_told_by_the_lockfile_and_third_party_code_is_left_out() {
+        let g = FakeGitlab::default();
+        let mut page = fixtures::vulnerabilities_page(false, "c1");
+        page["project"]["vulnerabilities"]["nodes"][0]["location"]["file"] = json!(".pnpm-store/v3/files/view.py");
+        g.answer(fixtures::graphql_key(PATH, None), page);
+        g.answer(api::dependencies_path(4211, 1), fixtures::dependencies());
+        let lock = r#"{"packages": {"node_modules/example-merge": {"version": "2.1.0", "dev": true}, "node_modules/example-router": {"version": "4.2.0"}}}"#;
+        g.answer(api::file_path(4211, "package-lock.json", "main"), json!({ "encoding": "base64", "content": base64::engine::general_purpose::STANDARD.encode(lock) }));
+        let imp = import_project(&g, &conn(), 4211, PATH).await.unwrap();
+        assert_eq!(imp.vulns.iter().filter(|v| v.dev).map(|v| v.package.as_str()).collect::<Vec<_>>(), ["example-merge"]);
+        assert_eq!(imp.libraries.iter().filter(|l| l.dev).map(|l| l.name.as_str()).collect::<Vec<_>>(), ["example-merge"]);
+        assert_eq!((imp.vulns.len(), imp.skipped), (4, 2), "the cached package's finding is skipped");
     }
 
     #[tokio::test]

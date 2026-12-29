@@ -535,7 +535,7 @@ pub async fn users(State(st): State<AppState>, ctx: AuthContext, Json(req): Json
 
 // ================================================================ endpoints and services
 
-#[derive(Serialize, ToSchema, Clone, Debug)]
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiEndpoint {
     pub service: String,
@@ -579,6 +579,16 @@ struct EndpointRow {
     xfo: u8,
     errs: u64,
     last: i64,
+}
+
+/// Shared cache namespace of the endpoints, and how long they are reused.
+const ENDPOINTS: &str = "appsec_endpoints";
+const ENDPOINTS_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The org's endpoints over the last week. Reads a week of entry spans' attributes, and one page asks for them
+/// several times (findings, inventory, policies): shared for a few minutes.
+async fn endpoints_of_week(st: &AppState, org: &str) -> Result<Vec<ApiEndpoint>, ApiError> {
+    Ok(std::sync::Arc::unwrap_or_clone(st.cache.get_or_load(ENDPOINTS, org, "week", ENDPOINTS_TTL, || endpoints_of(st, org, week())).await?))
 }
 
 pub async fn endpoints_of(st: &AppState, org: &str, range: TimeRange) -> Result<Vec<ApiEndpoint>, ApiError> {
@@ -801,8 +811,7 @@ pub fn evaluate_findings(endpoints: &[ApiEndpoint], triage: &HashMap<String, Str
     (findings, rules)
 }
 
-async fn findings_of(st: &AppState, org: &str, range: TimeRange) -> Result<(Vec<ApiEndpoint>, Vec<ApiFinding>, Vec<FindingRuleStatus>), ApiError> {
-    let endpoints = endpoints_of(st, org, range).await?;
+async fn findings_of(st: &AppState, org: &str, endpoints: Vec<ApiEndpoint>) -> Result<(Vec<ApiEndpoint>, Vec<ApiFinding>, Vec<FindingRuleStatus>), ApiError> {
     let triage = super::code_security::triage_map(st, org).await?;
     let (f, r) = evaluate_findings(&endpoints, &triage);
     Ok((endpoints, f, r))
@@ -815,7 +824,7 @@ fn week() -> TimeRange {
 
 #[utoipa::path(get, path = "/api/v1/appsec/findings", operation_id = "appsec_api_findings", responses((status = 200, body = ApiFindingsPage)), tag = "appsec")]
 pub async fn findings(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<ApiFindingsPage> {
-    let (_, findings, rules) = findings_of(&st, &ctx.org_id, week()).await?;
+    let (_, findings, rules) = findings_of(&st, &ctx.org_id, endpoints_of_week(&st, &ctx.org_id).await?).await?;
     let owasp = OWASP.iter().map(|(id, _)| NamedCount { name: id.to_string(), count: findings.iter().filter(|f| f.owasp == *id && f.status == "open").count() as u64 }).collect();
     Ok(Json(ApiFindingsPage { findings, rules, owasp }))
 }
@@ -837,7 +846,7 @@ pub struct ApiEndpointView {
 
 #[utoipa::path(get, path = "/api/v1/appsec/endpoints", operation_id = "appsec_endpoints", responses((status = 200, body = EndpointPage)), tag = "appsec")]
 pub async fn endpoints(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<EndpointPage> {
-    let (endpoints, findings, _) = findings_of(&st, &ctx.org_id, week()).await?;
+    let (endpoints, findings, _) = findings_of(&st, &ctx.org_id, endpoints_of_week(&st, &ctx.org_id).await?).await?;
     let mut by: HashMap<String, BTreeMap<String, usize>> = HashMap::new();
     for f in findings.iter().filter(|f| f.status == "open") {
         *by.entry(format!("{}|{}|{}", f.service, f.method, f.route)).or_default().entry(f.severity.clone()).or_default() += 1;
@@ -905,20 +914,60 @@ fn daily_counts(cond: &str, start: i64, days: i64) -> String {
     format!("[{}]", counts.join(", "))
 }
 
+/// The services of the last week, and how many of their spans carry App & API Protection attributes.
+#[derive(clickhouse::Row, Deserialize)]
+struct SeenService {
+    service: String,
+    env: String,
+    lang: String,
+    appsec: u64,
+}
+
+#[derive(clickhouse::Row, Deserialize)]
+struct ServiceSecurity {
+    service: String,
+    protected: u8,
+    sec: u64,
+    days: Vec<u64>,
+}
+
 pub async fn services_of(st: &AppState, org: &str) -> Result<Vec<AppsecService>, ApiError> {
     let now = chrono::Utc::now().timestamp_millis();
     let start = now - now.rem_euclid(DAY) - 6 * DAY;
-    let days = daily_counts(&security(), start, 7);
-    let rows: Vec<ServiceRow> = st
+    let seen: Vec<SeenService> = st
         .ch(org)
-        .query(&format!(
-            "SELECT ServiceName AS service, any({ENV}) AS env, any(ResourceAttributes['telemetry.sdk.language']) AS lang, toUInt8(max({ENABLED})) AS protected, \
-             countIf({}) AS sec, {days} AS days \
-             FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL 7 DAY AND {ENTRY} GROUP BY service ORDER BY sec DESC, service",
-            security()
-        ))
+        .query(
+            "SELECT toString(ServiceName) AS service, toString(any(Env)) AS env, toString(any(Language)) AS lang, sum(Appsec) AS appsec \
+             FROM otel.service_versions WHERE OrgId = {oc_org:String} AND Hour >= toStartOfHour(now() - INTERVAL 7 DAY) GROUP BY service",
+        )
         .fetch_all()
         .await?;
+    // Only the services whose spans have such attributes: reading the attributes of a week of spans is slow.
+    let watched: Vec<&str> = seen.iter().filter(|s| s.appsec > 0).map(|s| s.service.as_str()).collect();
+    let mut security: HashMap<String, ServiceSecurity> = HashMap::new();
+    if !watched.is_empty() {
+        let days = daily_counts(&self::security(), start, 7);
+        let rows: Vec<ServiceSecurity> = st
+            .ch(org)
+            .query(&format!(
+                "SELECT toString(ServiceName) AS service, toUInt8(max({ENABLED})) AS protected, countIf({}) AS sec, {days} AS days \
+                 FROM otel.otel_traces WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL 7 DAY AND {ENTRY} AND ServiceName IN ? GROUP BY service",
+                self::security()
+            ))
+            .bind(&watched)
+            .fetch_all()
+            .await?;
+        security.extend(rows.into_iter().map(|r| (r.service.clone(), r)));
+    }
+    let mut rows: Vec<ServiceRow> = seen
+        .into_iter()
+        .map(|s| {
+            let found = security.remove(&s.service);
+            let (protected, sec, days) = found.map_or((0, 0, vec![0; 7]), |f| (f.protected, f.sec, f.days));
+            ServiceRow { service: s.service, env: s.env, lang: s.lang, protected, sec, days }
+        })
+        .collect();
+    rows.sort_by(|a, b| b.sec.cmp(&a.sec).then_with(|| a.service.cmp(&b.service)));
     let policies = waf::list_rows(st, org, Kind::Policy).await?;
     let vulns = super::code_security::list_library_vulnerabilities(State(st.clone()), crate::state::OrgId(org.to_string()), Json(super::code_security::CsFilter { limit: 5000, ..Default::default() })).await?.0.vulnerabilities;
     let setup_iast: Vec<String> = sqlx::query_scalar("SELECT DISTINCT service FROM cs_libraries WHERE org_id = $1 AND source = 'runtime'").bind(org).fetch_all(&st.postgres).await?;
@@ -1008,7 +1057,7 @@ async fn trend(st: &AppState, org: &str, expr: &str, range: TimeRange) -> Result
 #[utoipa::path(post, path = "/api/v1/appsec/overview", operation_id = "appsec_overview", request_body = AppsecOverviewRequest, responses((status = 200, body = AppsecOverview)), tag = "appsec")]
 pub async fn overview(State(st): State<AppState>, ctx: AuthContext, Json(req): Json<AppsecOverviewRequest>) -> ApiResult<AppsecOverview> {
     let org = &ctx.org_id;
-    let (endpoints, findings, rules) = findings_of(&st, org, req.range).await?;
+    let (endpoints, findings, rules) = findings_of(&st, org, endpoints_of(&st, org, req.range).await?).await?;
     let open: Vec<&ApiFinding> = findings.iter().filter(|f| f.status == "open").collect();
     let mut by_sev: BTreeMap<String, usize> = ["critical", "high", "medium", "low", "info"].iter().map(|s| (s.to_string(), 0)).collect();
     for f in &open {
@@ -1097,13 +1146,16 @@ struct EventRow {
 
 #[utoipa::path(get, path = "/api/v1/appsec/business-logic", operation_id = "appsec_business_logic", responses((status = 200, body = BusinessLogic)), tag = "appsec")]
 pub async fn business_logic(State(st): State<AppState>, ctx: AuthContext) -> ApiResult<BusinessLogic> {
+    // By key presence, which the attribute key index answers per granule (see ATTACK), not by reading every span's keys.
+    let tracked: Vec<String> = BUSINESS_EVENTS.iter().map(|(e, _)| format!("mapContains(SpanAttributes, 'appsec.events.{e}.track')")).collect();
     let rows: Vec<EventRow> = st
         .ch(&ctx.org_id)
-        .query(
+        .query(&format!(
             "SELECT replaceRegexpOne(replaceRegexpOne(k, '^appsec\\\\.events\\\\.', ''), '\\\\.track$', '') AS event, count() AS n, groupUniqArray(10)(ServiceName) AS services \
-             FROM otel.otel_traces ARRAY JOIN mapKeys(SpanAttributes) AS k WHERE OrgId = {oc_org:String} AND Timestamp >= now() - INTERVAL 7 DAY \
-             AND startsWith(k, 'appsec.events.') AND endsWith(k, '.track') GROUP BY event",
-        )
+             FROM otel.otel_traces ARRAY JOIN mapKeys(SpanAttributes) AS k WHERE OrgId = {{oc_org:String}} AND Timestamp >= now() - INTERVAL 7 DAY \
+             AND ({}) AND startsWith(k, 'appsec.events.') AND endsWith(k, '.track') GROUP BY event",
+            tracked.join(" OR ")
+        ))
         .fetch_all()
         .await?;
     let by: HashMap<String, EventRow> = rows.into_iter().map(|r| (r.event.clone(), r)).collect();
@@ -1111,7 +1163,7 @@ pub async fn business_logic(State(st): State<AppState>, ctx: AuthContext) -> Api
         .iter()
         .map(|(e, d)| BusinessEvent { event: e.to_string(), description: d.to_string(), requests7d: by.get(*e).map_or(0, |r| r.n), services: by.get(*e).map(|r| r.services.clone()).unwrap_or_default() })
         .collect();
-    let eps = endpoints_of(&st, &ctx.org_id, week()).await?;
+    let eps = endpoints_of_week(&st, &ctx.org_id).await?;
     let suggested = eps
         .iter()
         .filter(|e| is_auth_route(e) && e.login_events == 0)

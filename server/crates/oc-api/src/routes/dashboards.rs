@@ -983,7 +983,7 @@ pub(crate) async fn upsert_seed(pg: &sqlx::PgPool, org: &str, user: Option<&str>
     };
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO dashboards (id, org_id, title, description, kind, logo, author_id, teams, definition) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7::uuid, $8, $9) ON CONFLICT (id) {refresh}"
+         VALUES ($1, $2, $3, $4, $5, $6, (SELECT id FROM users WHERE id = $7::uuid), $8, $9) ON CONFLICT (id) {refresh}"
     )))
     .bind(if org == "default" { id.to_string() } else { format!("{org}-{id}") })
     .bind(org)

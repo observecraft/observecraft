@@ -140,7 +140,9 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     ttl: 72h
-    timeout: 10s
+    # An insert also fills the tables built from it: a big batch on a busy ClickHouse takes tens of seconds. Cut off
+    # before it ends, it is sent again and again, and its Kafka partition stands still.
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -162,7 +164,7 @@ exporters:
     username: ${env:CLICKHOUSE_USER}
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
-    timeout: 10s
+    timeout: 60s
     metrics_tables:
       gauge: { name: metrics_ingest_gauge }
       sum: { name: metrics_ingest_sum }
@@ -180,7 +182,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_k8s_objects
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -192,7 +194,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_events
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -204,7 +206,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_network
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -216,7 +218,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_pathways
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -228,7 +230,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_rum
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -240,7 +242,7 @@ exporters:
     password: ${env:CLICKHOUSE_PASSWORD}
     create_schema: false
     logs_table_name: otel_rum_replay
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
@@ -253,7 +255,7 @@ exporters:
     create_schema: false
     traces_table_name: otel_ci_traces
     ttl: 720h
-    timeout: 10s
+    timeout: 60s
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s

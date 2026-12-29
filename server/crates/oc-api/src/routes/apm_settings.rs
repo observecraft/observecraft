@@ -945,10 +945,9 @@ async fn defaults_of(st: &AppState, org: &str) -> Result<ApmDefaults, ApiError> 
     let envs = st
         .ch(org)
         .query(
-            "SELECT ResourceAttributes['deployment.environment'] AS env, uniqExact(ServiceName) AS services FROM otel.otel_traces \
-             WHERE OrgId = {oc_org:String} AND Timestamp >= fromUnixTimestamp64Milli(?) AND env != '' GROUP BY env ORDER BY services DESC, env LIMIT 50",
+            "SELECT toString(Env) AS env, uniqExact(ServiceName) AS services FROM otel.service_versions \
+             WHERE OrgId = {oc_org:String} AND Hour >= toStartOfHour(now() - INTERVAL 1 DAY) AND Env != '' GROUP BY env ORDER BY services DESC, env LIMIT 50",
         )
-        .bind(now - 86_400_000)
         .fetch_all::<E>()
         .await?;
     let keys = st
