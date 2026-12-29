@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.32.1](https://github.com/observecraft/observecraft/compare/v0.32.0...v0.32.1) (2026-12-29)
+
+
+### Bug fixes
+
+* keep metrics ingestion, rollups and heavy pages working on a busy install ([4ac64fe](https://github.com/observecraft/observecraft/commit/4ac64fea5b911d784bbd3251ab2f0164a6615331))
+
+
+### Dependencies
+
+* bump googleapis/release-please-action ([ff6ea23](https://github.com/observecraft/observecraft/commit/ff6ea23c8b9591b7c0f1ffa48dc2681b6727679a))
+
 ## [0.32.0](https://github.com/observecraft/observecraft/compare/v0.31.3...v0.32.0) (2026-12-28)
 
 
