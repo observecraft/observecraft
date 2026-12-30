@@ -77,6 +77,17 @@ pub fn graphql_key(full_path: &str, after: Option<&str>) -> String {
     format!("graphql {full_path} {}", after.unwrap_or("-"))
 }
 
+/// The key a question about a project's files is answered under.
+pub fn files_key(full_path: &str) -> String {
+    format!("files {full_path}")
+}
+
+/// GitLab's answer about a project's files: those that exist on the branch.
+pub fn existing_files(paths: &[&str]) -> Value {
+    let nodes: Vec<Value> = paths.iter().map(|p| json!({ "path": p })).collect();
+    json!({ "project": { "repository": { "tree": { "lastCommit": { "sha": "0a1b2c3d" } }, "blobs": { "nodes": nodes } } } })
+}
+
 fn identifier(kind: &str, id: &str, name: &str, url: &str) -> Value {
     json!({ "externalType": kind, "externalId": id, "name": name, "url": url })
 }
@@ -166,7 +177,8 @@ impl GitlabApi for FakeGitlab {
     }
 
     async fn graphql(&self, base: &str, token: &str, _query: &str, variables: Value) -> Result<Value, GitlabError> {
-        let key = graphql_key(variables["fullPath"].as_str().unwrap_or_default(), variables["after"].as_str());
+        let path = variables["fullPath"].as_str().unwrap_or_default();
+        let key = if variables["paths"].is_array() { files_key(path) } else { graphql_key(path, variables["after"].as_str()) };
         self.get(base, token, &key).await
     }
 }

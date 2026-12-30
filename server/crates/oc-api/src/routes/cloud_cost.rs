@@ -357,6 +357,32 @@ pub async fn delete_file(st: &AppState, org: &str, file_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// Removes what [`delete_file`] and a later insert replaced in the files whose id starts with `files`. A line that
+/// moved within its bill never merges with the row deleting it, so both would stay for the table's whole retention, and
+/// a bill is rewritten several times a day. A file's current rows are its last insert's: everything older is replaced.
+pub async fn purge_replaced(st: &AppState, org: &str, files: &str) -> Result<(), ApiError> {
+    let sql = format!(
+        "SELECT FileId, max_live FROM (SELECT FileId, maxIf(Version, IsDeleted = 0) AS max_live, min(Version) AS oldest FROM {TABLE} \
+         WHERE OrgId = {{oc_org:String}} AND startsWith(FileId, ?) GROUP BY FileId) WHERE oldest < max_live"
+    );
+    let replaced: Vec<(String, u64)> = st.ch(org).query(&sql).bind(files).fetch_all().await?;
+    let (local, on) = (st.tables.local(TABLE), st.tables.on_cluster());
+    for (file, version) in replaced {
+        // The rows first, then the ones deleting them: the other way round, they would show again in between.
+        for deleted in [0u8, 1] {
+            st.ch(org)
+                .query(&format!("ALTER TABLE {local}{on} DELETE WHERE OrgId = ? AND FileId = ? AND IsDeleted = ? AND Version < ? SETTINGS mutations_sync = 2"))
+                .bind(org)
+                .bind(&file)
+                .bind(deleted)
+                .bind(version)
+                .execute()
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(clickhouse::Row, Deserialize)]
 pub struct StoredLine {
     #[serde(rename = "ChargeDate")]

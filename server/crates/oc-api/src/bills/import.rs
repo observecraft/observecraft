@@ -154,6 +154,13 @@ pub async fn replace_month(st: &AppState, org: &str, config_id: i64, m: &MonthRu
     Ok(())
 }
 
+/// Removes the rows earlier runs replaced. The costs are right without it, only slower to read: the next run tries again.
+async fn purge(st: &AppState, org: &str, provider: &str, account: &str) {
+    if let Err(e) = cloud_cost::purge_replaced(st, org, &format!("bill:{provider}:{account}:")).await {
+        tracing::warn!(error = %e, org, provider, "removing replaced cost line items");
+    }
+}
+
 /// A bill's downloaded files, in a directory removed when it's dropped. Each file keeps its name: its
 /// extension (`.parquet`, `.csv.gz`) tells DuckDB how to read it.
 struct BillDir {
@@ -268,6 +275,7 @@ impl Crawler for AwsBills {
             months += 1;
             rows += lines.len();
         }
+        purge(st, &key.org_id, "aws", &c.account_id).await;
         Ok(Outcome::Collected { end_ms: now_ms, metrics: months, points: rows, warning: None })
     }
 }
@@ -360,6 +368,7 @@ impl Crawler for AzureBills {
                 rows += lines.len();
             }
         }
+        purge(st, &key.org_id, "azure", &c.id.to_string()).await;
         Ok(Outcome::Collected { end_ms: now_ms, metrics: months, points: rows, warning })
     }
 }
@@ -418,6 +427,37 @@ mod tests {
             .unwrap()
     }
 
+    /// Every row stored, replaced and deleted ones included.
+    async fn stored_rows(st: &AppState, org: &str) -> u64 {
+        st.ch(org).query("SELECT count() FROM otel.cloud_costs WHERE OrgId = {oc_org:String}").fetch_one().await.unwrap()
+    }
+
+    /// Rows replaced before they were removed go with the next run, though no bill changed; another file's stay.
+    #[tokio::test]
+    async fn replaced_rows_are_removed_and_the_current_ones_kept() {
+        let Some((_, states)) = crate::test_support::replicas(1).await else { return };
+        let st = &states[0];
+        let org = crate::test_support::new_org(st, "bills-purge").await;
+        let line = |cost: f64| BillLine { date: "2026-10-01".into(), service: "AmazonEC2".into(), billed: cost, effective: cost, ..Default::default() };
+        let bill = "bill:aws:123456789012:2026-10";
+        for (version, costs) in [(1, vec![1.0, 2.0, 3.0]), (3, vec![4.0, 5.0])] {
+            if version > 1 {
+                cloud_cost::delete_file(st, &org, bill).await.unwrap();
+            }
+            let version = if version == 1 { 1 } else { chrono::Utc::now().timestamp_millis() as u64 + 1 };
+            let lines: Vec<BillLine> = costs.into_iter().map(line).collect();
+            cloud_cost::insert(st, &cost_lines(&org, bill, "aws", &lines, version)).await.unwrap();
+        }
+        cloud_cost::insert(st, &cost_lines(&org, "bill:aws:210987654321:2026-10", "aws", &[line(7.0)], 1)).await.unwrap();
+        assert_eq!(sums(st, &org, "aws").await, (16.0, 16.0, 3));
+        cloud_cost::purge_replaced(st, &org, "bill:aws:123456789012:").await.unwrap();
+        assert_eq!((sums(st, &org, "aws").await, stored_rows(st, &org).await), ((16.0, 16.0, 3), 3));
+        // Deleted and not read again yet: what is deleted stays deleted.
+        cloud_cost::delete_file(st, &org, bill).await.unwrap();
+        cloud_cost::purge_replaced(st, &org, "bill:aws:123456789012:").await.unwrap();
+        assert_eq!(sums(st, &org, "aws").await, (7.0, 7.0, 1));
+    }
+
     #[tokio::test]
     async fn a_month_is_read_again_only_when_aws_rewrites_it() {
         let Some((_, states)) = crate::test_support::replicas(1).await else { return };
@@ -456,6 +496,9 @@ mod tests {
         deliver(&bucket, "2026-10", "e2", &[("2026-10-01", "AmazonEC2", 11.0)]);
         assert!(matches!(importer.run(st, &key, now).await.unwrap(), Outcome::Collected { metrics: 1, points: 1, .. }));
         assert_eq!(sums(st, &org, "aws").await, (15.0, 15.0, 2));
+        // What was replaced is removed, not kept next to its deletion: a bill rewritten several times a day would
+        // hold many times its rows.
+        assert_eq!(stored_rows(st, &org).await, 2);
         let imported: Value = sqlx::query_scalar("SELECT imported FROM cost_bill_configs WHERE org_id = $1").bind(&org).fetch_one(&st.postgres).await.unwrap();
         assert_eq!(imported, json!({ "2026-10": "e2", "2026-11": "e1" }));
     }

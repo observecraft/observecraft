@@ -15,10 +15,12 @@
 //! - GitLab's state carries over: dismissed → muted (with GitLab's reason), resolved → resolved, and detected or
 //!   confirmed but `resolvedOnDefaultBranch` (its last default-branch pipeline no longer found it; GitLab keeps it
 //!   detected until someone resolves it) → resolved, [`NO_LONGER_DETECTED`], reopened if found again. `last_seen`
-//!   is when a finding was last detected. A complete import resolves the project's GitLab findings it no longer
+//!   is when a finding was last detected. A scanner that no longer runs (another one took its place, or the project
+//!   changed language) never tells that: findings in files gone from the default branch are resolved too
+//!   ([`FILE_GONE`]), except secrets, which stay in the history until they are rotated. A complete import resolves the project's GitLab findings it no longer
 //!   lists.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -57,8 +59,19 @@ primaryIdentifier { externalType externalId name url } identifiers { externalTyp
 ... on VulnerabilityLocationDependencyScanning { file dependency { package { name } version } } \
 ... on VulnerabilityLocationContainerScanning { image operatingSystem dependency { package { name } version } } } } } } }";
 
+/// Files asked about per request.
+const FILES_PER_REQUEST: usize = 100;
+
+/// Which of some files exist on a branch. The branch's last commit tells an answer without files from a token that
+/// can't read the code.
+pub const FILES_QUERY: &str = "query($fullPath: ID!, $ref: String!, $paths: [String!]!) { project(fullPath: $fullPath) { repository { \
+tree(ref: $ref) { lastCommit { sha } } blobs(ref: $ref, paths: $paths) { nodes { path } } } } }";
+
 /// The reason of a finding GitLab still lists but its last default-branch pipeline no longer found.
 pub const NO_LONGER_DETECTED: &str = "No longer detected on the default branch";
+
+/// The reason of a finding GitLab still lists though its file is no longer on the default branch.
+pub const FILE_GONE: &str = "The file is no longer on the default branch";
 
 /// The query's variables for a page.
 pub fn variables(full_path: &str, after: Option<&str>) -> Value {
@@ -337,8 +350,39 @@ pub async fn import_project(api: &dyn GitlabApi, conn: &Connection, project_id: 
         }
     }
     out.libraries = libraries(api, conn, project_id, &out.vulns).await?;
+    close_gone_files(api, conn, full_path, &mut out).await?;
     mark_development(api, conn, project_id, &mut out).await?;
     Ok(out)
+}
+
+/// Closes the open findings, and drops the libraries, of files that are no longer on the default branch. Secrets stay
+/// open: a deleted file's are still in the history.
+async fn close_gone_files(api: &dyn GitlabApi, conn: &Connection, full_path: &str, imp: &mut ProjectImport) -> Result<(), GitlabError> {
+    let open = |v: &GitlabVuln| v.kind != "secret" && v.resolved_at.is_none() && matches!(v.state.as_str(), "detected" | "confirmed");
+    let files: BTreeSet<String> = imp.vulns.iter().filter(|v| open(v)).map(|v| &v.file).chain(imp.libraries.iter().map(|l| &l.file)).filter(|f| !f.is_empty()).cloned().collect();
+    let files: Vec<String> = files.into_iter().collect();
+    let mut gone: HashSet<String> = HashSet::new();
+    for paths in files.chunks(FILES_PER_REQUEST) {
+        let variables = json!({ "fullPath": full_path, "ref": imp.project.default_branch, "paths": paths });
+        let answer = match api.graphql(&conn.base_url, &conn.token, FILES_QUERY, variables).await {
+            Ok(v) => v,
+            Err(e @ GitlabError::Throttled(_)) => return Err(e),
+            Err(e) => {
+                tracing::debug!(project = full_path, error = e.message(), "the default branch's files could not be read: findings in deleted files stay open");
+                return Ok(());
+            }
+        };
+        let repository = &answer["project"]["repository"];
+        let (Some(_), Some(nodes)) = (repository.pointer("/tree/lastCommit/sha").and_then(Value::as_str), repository.pointer("/blobs/nodes").and_then(Value::as_array)) else { return Ok(()) };
+        let there: HashSet<&str> = nodes.iter().filter_map(|n| n["path"].as_str()).collect();
+        gone.extend(paths.iter().filter(|p| !there.contains(p.as_str())).cloned());
+    }
+    for v in imp.vulns.iter_mut().filter(|v| open(v) && gone.contains(&v.file)) {
+        v.resolved_at = Some(0);
+        v.reason = FILE_GONE.into();
+    }
+    imp.libraries.retain(|l| !gone.contains(&l.file));
+    Ok(())
 }
 
 /// Marks what never ships: dependencies of tests, examples and documentation, and those the lockfile on the default
@@ -370,7 +414,7 @@ async fn mark_development(api: &dyn GitlabApi, conn: &Connection, project_id: u6
 }
 
 /// The project's libraries: GitLab's dependency list (Ultimate; skipped when GitLab refuses it) and the packages
-/// its dependency findings name.
+/// its open dependency findings name.
 async fn libraries(api: &dyn GitlabApi, conn: &Connection, project_id: u64, vulns: &[GitlabVuln]) -> Result<Vec<Library>, GitlabError> {
     let mut out: Vec<Library> = Vec::new();
     let mut push = |l: Library| {
@@ -394,7 +438,7 @@ async fn libraries(api: &dyn GitlabApi, conn: &Connection, project_id: u64, vuln
             break;
         }
     }
-    for v in vulns.iter().filter(|v| v.kind == "dependency" && !v.package.is_empty()) {
+    for v in vulns.iter().filter(|v| v.kind == "dependency" && v.resolved_at.is_none() && !v.package.is_empty()) {
         push(Library { ecosystem: v.ecosystem.clone(), name: model::normalize_name(&v.ecosystem, &v.package), version: v.version.clone(), file: v.file.clone(), ..Default::default() });
     }
     Ok(out)
@@ -816,6 +860,37 @@ mod tests {
         assert_eq!(imp.vulns.iter().filter(|v| v.dev).map(|v| v.package.as_str()).collect::<Vec<_>>(), ["example-merge"]);
         assert_eq!(imp.libraries.iter().filter(|l| l.dev).map(|l| l.name.as_str()).collect::<Vec<_>>(), ["example-merge"]);
         assert_eq!((imp.vulns.len(), imp.skipped), (4, 2), "the cached package's finding is skipped");
+    }
+
+    /// GitLab keeps reporting what a scanner that no longer runs once found: nothing tells it the file is gone.
+    #[tokio::test]
+    async fn findings_in_files_gone_from_the_default_branch_are_closed_except_secrets() {
+        let import = |files: Option<Value>| async move {
+            let g = FakeGitlab::default();
+            g.answer(fixtures::graphql_key(PATH, None), fixtures::vulnerabilities_page(false, "c1"));
+            g.answer(api::dependencies_path(4211, 1), fixtures::dependencies());
+            if let Some(f) = files {
+                g.answer(fixtures::files_key(PATH), f);
+            }
+            import_project(&g, &conn(), 4211, PATH).await.unwrap()
+        };
+        let closed = |imp: &ProjectImport| imp.vulns.iter().filter(|v| v.reason == FILE_GONE).map(|v| (v.kind, v.resolved_at)).collect::<Vec<_>>();
+
+        // Only requirements.txt is left. A deleted file's secret is still in the history: it stays open.
+        let imp = import(Some(fixtures::existing_files(&["requirements.txt"]))).await;
+        let gone = closed(&imp);
+        assert!(gone.contains(&("dependency", Some(0))) && gone.contains(&("sast", Some(0))), "{gone:?}");
+        assert!(gone.iter().all(|(kind, _)| *kind != "secret"), "{gone:?}");
+        assert!(imp.vulns.iter().filter(|v| v.state == "dismissed" || v.state == "resolved").all(|v| v.reason != FILE_GONE), "a decision made in GitLab stays");
+        assert_eq!(imp.libraries.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["example-http"], "the libraries of a deleted lockfile are gone too");
+
+        // Every file is there, GitLab didn't answer, or the token can't read the code: nothing is closed.
+        let all: Vec<String> = imp.vulns.iter().map(|v| v.file.clone()).chain(["package-lock.json".into(), "requirements.txt".into()]).collect();
+        let unreadable = json!({ "project": { "repository": { "tree": null, "blobs": { "nodes": [] } } } });
+        for files in [Some(fixtures::existing_files(&all.iter().map(String::as_str).collect::<Vec<_>>())), None, Some(unreadable)] {
+            let imp = import(files).await;
+            assert_eq!((closed(&imp), imp.libraries.len()), (vec![], 3));
+        }
     }
 
     #[tokio::test]
