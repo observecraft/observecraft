@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.3](https://github.com/observecraft/observecraft/compare/v0.32.2...v0.32.3) (2026-12-30)
+
+
+### Bug fixes
+
+* close findings of deleted files and drop replaced cost rows ([ac67d08](https://github.com/observecraft/observecraft/commit/ac67d08a2f73c2fbd99d3d58da1a2a57afe4575d))
+
 ## [0.32.2](https://github.com/observecraft/observecraft/compare/v0.32.1...v0.32.2) (2026-12-30)
 
 
