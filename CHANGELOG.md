@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.32.2](https://github.com/observecraft/observecraft/compare/v0.32.1...v0.32.2) (2026-12-30)
+
+
+### Bug fixes
+
+* let metrics catch up, deliver library telemetry and tidy monitor emails ([cf66204](https://github.com/observecraft/observecraft/commit/cf66204de5ceb1e48fc7b29a6c64b05175696a46))
+
 ## [0.32.1](https://github.com/observecraft/observecraft/compare/v0.32.0...v0.32.1) (2026-12-29)
 
 
