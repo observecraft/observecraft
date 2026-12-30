@@ -174,7 +174,14 @@ exporters:
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
-    sending_queue: *queue
+    # An export holds its batch in the queue until it is stored: the queue holds that one and the next (~900 bytes a
+    # point). One that fills up below min_size makes every batch wait for the timer, and a backlog never shrinks.
+    sending_queue:
+      wait_for_result: true
+      block_on_overflow: true
+      sizer: bytes
+      queue_size: 67108864
+      batch: { sizer: items, flush_timeout: 5s, min_size: 30000, max_size: 100000 }
   clickhouse/k8s:
     endpoint: ${env:OC_CLICKHOUSE_TCP_ENDPOINT:-tcp://clickhouse:9000?dial_timeout=10s}
     database: otel

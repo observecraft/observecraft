@@ -22,7 +22,7 @@ test('every storage exporter preserves Kafka ownership until export, with unlimi
     assert.equal(exporter.retry_on_failure.max_elapsed_time, '0s', `${name}: storage outages must not expire accepted data`);
     assert.equal(exporter.sending_queue.storage, undefined, `${name}: Collector cannot await a persistent queue`);
     assert.equal(exporter.sending_queue.sizer, 'bytes', name);
-    assert.ok(exporter.sending_queue.queue_size <= 32 * 1024 * 1024, `${name}: working memory is bounded`);
+    assert.ok(exporter.sending_queue.queue_size <= (name === 'clickhouse/metrics' ? 64 : 32) * 1024 * 1024, `${name}: working memory is bounded`);
   }
   for (const [name, receiver] of Object.entries(config.receivers)) {
     if (!name.startsWith('kafka/')) continue;
@@ -38,6 +38,14 @@ test('a big insert on a busy ClickHouse ends before its exporter gives up and se
   for (const [name, exporter] of Object.entries(config.exporters)) {
     if (name.startsWith('clickhouse')) assert.ok(parseInt(exporter.timeout, 10) >= 60, `${name}: ${exporter.timeout}`);
   }
+});
+
+// An export holds its batch in the queue until it is stored. A queue that fills up before a batch reaches its size makes
+// every batch wait for the flush timer: a backlog then never shrinks. ~900 bytes per point (OTLP) measured.
+test('the metrics queue holds one batch being stored and the next one, so a backlog drains without waiting for the timer', () => {
+  const { queue_size, batch } = config.exporters['clickhouse/metrics'].sending_queue;
+  assert.ok(queue_size >= 2 * batch.min_size * 900, `${queue_size} bytes for batches of ${batch.min_size} points`);
+  assert.ok(batch.max_size >= batch.min_size);
 });
 
 test('Vector acknowledges durable log sinks after delivery and keeps live tail best effort', () => {

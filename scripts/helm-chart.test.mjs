@@ -2,6 +2,7 @@
 // finds nothing) and checks where the bundled Valkey's password comes from. Skipped without helm.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
@@ -33,6 +34,20 @@ test('bundled ClickHouse: a read-only root with writable entrypoint scratch spac
   assert.match(sts, /name: CLICKHOUSE_SKIP_USER_SETUP, value: "1"/);
   assert.match(sts, /name: tmp, mountPath: \/tmp/);
   assert.match(sts, /name: tmp\n\s+emptyDir: \{\}/);
+});
+
+// Left out, the intake calls localhost: the tracers' libraries and uploaded code scans never reached Code Security.
+test('the intake is given every address of the server it forwards to', { skip: !hasHelm }, () => {
+  const source = readFileSync(new URL('../server/crates/oc-intake/src/main.rs', import.meta.url), 'utf8');
+  const wanted = [...source.matchAll(/env\(\s*"(OC_INTAKE_\w+_URL)",\s*"http:\/\/localhost:8090(\/ingest\/[\w-]+)"/g)];
+  assert.ok(wanted.length >= 7, `${wanted.length} addresses found in the intake`);
+  const r = render([], ['intake']);
+  assert.ok(r.ok, r.err);
+  const compose = readFileSync(new URL('../deploy/docker-compose.yml', import.meta.url), 'utf8');
+  for (const [, name, path] of wanted) {
+    assert.ok(r.out.includes(`{ name: ${name}, value: "http://oc-observecraft-server:8090${path}" }`), `chart: ${name}`);
+    assert.ok(compose.includes(`${name}: http://server:8090${path}\n`), `compose: ${name}`);
+  }
 });
 
 test('ingestion profile waits for shards and buffers HTTP errors until query completion', { skip: !hasHelm }, () => {

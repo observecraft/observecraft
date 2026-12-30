@@ -312,6 +312,30 @@ pub fn fmt_num(v: f64) -> String {
     }
 }
 
+/// A measured value as a notification says it: two decimals (four below 1), all of them when rounding would put it on
+/// a threshold it crossed.
+pub fn fmt_value(v: f64, opts: &MonitorOptions) -> String {
+    let scale = if v.abs() < 1.0 { 10_000.0 } else { 100.0 };
+    let rounded = (v * scale).round() / scale;
+    let t = &opts.thresholds;
+    let on_threshold = [Some(t.critical), t.warning, t.critical_recovery, t.warning_recovery].into_iter().flatten().any(|t| t == rounded);
+    fmt_num(if on_threshold { v } else { rounded })
+}
+
+/// A monitor's name for one of its alerts: `{{host.name}}` is the group's `host`. Unknown variables are kept.
+pub fn alert_name(name: &str, group: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(open) = rest.find("{{") {
+        let Some(close) = rest[open..].find("}}").map(|i| open + i + 2) else { break };
+        out.push_str(&rest[..open]);
+        let value = rest[open + 2..close - 2].trim().strip_suffix(".name").and_then(|k| group.get(k));
+        out.push_str(value.map_or(&rest[open..close], String::as_str));
+        rest = &rest[close..];
+    }
+    out + rest
+}
+
 /// `host:a,service:b`, or `*` for an ungrouped query.
 pub fn group_key(tags: &BTreeMap<String, String>) -> String {
     if tags.is_empty() {
@@ -514,10 +538,10 @@ pub fn render_message(template: &str, ctx: &MessageContext) -> String {
             continue;
         }
         let value = match tag {
-            "value" => ctx.value.map(fmt_num),
+            "value" => ctx.value.map(|v| fmt_value(v, ctx.opts)),
             "threshold" => Some(fmt_num(ctx.opts.thresholds.critical)),
             "warn_threshold" => ctx.opts.thresholds.warning.map(fmt_num),
-            "monitor.name" => Some(ctx.monitor_name.to_string()),
+            "monitor.name" => Some(alert_name(ctx.monitor_name, ctx.group)),
             t => t.strip_suffix(".name").and_then(|k| ctx.group.get(k).cloned()),
         };
         out.push_str(&value.unwrap_or_else(|| raw.to_string()));
@@ -670,6 +694,24 @@ mod tests {
         assert_eq!(d.active_at(2 * DAY_MS + 60_000), None, "Saturday");
         assert_eq!(d.active_at(3 * DAY_MS + 60_000), None, "Sunday");
         assert!(d.active_at(4 * DAY_MS + 60_000).is_some(), "Monday");
+    }
+
+    #[test]
+    fn names_and_values_read_as_a_person_would_write_them() {
+        let group = parse_group_key("replica:clickhouse-0,env:prod");
+        assert_eq!(alert_name("Disk almost full on {{replica.name}}", &group), "Disk almost full on clickhouse-0");
+        assert_eq!(alert_name("Disk {{ replica.name }} {{zone.name}} {{value}}", &group), "Disk clickhouse-0 {{zone.name}} {{value}}");
+        assert_eq!(alert_name("CPU {{", &group), "CPU {{");
+        let o = opts();
+        assert_eq!(fmt_value(74.5892, &o), "74.59");
+        assert_eq!(fmt_value(12.0, &o), "12");
+        assert_eq!(fmt_value(0.012345, &o), "0.0123");
+        assert_eq!(fmt_value(-1234.567, &o), "-1234.57");
+        // Never rounded onto the threshold it crossed.
+        let critical = o.thresholds.critical;
+        assert_eq!(fmt_value(critical + 0.0012, &o), fmt_num(critical + 0.0012));
+        let ctx = MessageContext { status: MonitorStatus::Alert, previous: MonitorStatus::Ok, value: Some(74.5892), opts: &o, monitor_name: "Disk on {{replica.name}}", group: &group };
+        assert_eq!(render_message("{{monitor.name}}: {{value}}%", &ctx), "Disk on clickhouse-0: 74.59%");
     }
 
     #[test]

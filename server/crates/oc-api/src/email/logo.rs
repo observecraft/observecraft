@@ -1,4 +1,4 @@
-//! The logo every email carries, as a 96 px PNG drawn once from the geometry of
+//! The logo every email carries, as a 48 px PNG (twice its size: a client that ignores it shows a small logo still) drawn once from the geometry of
 //! `web/public/logo.svg` (mail clients don't show SVG): the teal square, the white ring and the
 //! amber line. Keep the two in step.
 
@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-pub(crate) const SIZE: u32 = 96;
+pub(crate) const SIZE: u32 = 48;
 
 fn paint(r: u8, g: u8, b: u8) -> Paint<'static> {
     let mut p = Paint::default();
@@ -56,13 +56,13 @@ pub(crate) fn png() -> &'static [u8] {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn logo_is_a_96px_png_in_the_brand_colour() {
+    fn logo_is_a_48px_png_in_the_brand_colour() {
         let png = super::png();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 96);
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 48);
         let pm = tiny_skia::Pixmap::decode_png(png).unwrap();
         // A corner of the square (inside the rounding) is the brand teal.
-        let p = pm.pixel(48, 4).unwrap();
+        let p = pm.pixel(24, 2).unwrap();
         assert_eq!((p.red(), p.green(), p.blue()), (0x0b, 0x5f, 0x5c));
     }
 }

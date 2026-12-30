@@ -4,7 +4,7 @@
 
 use super::frame::{colors, Button, ButtonStyle, Cell, Footer, Frame, Picture, Product, Row, Run, CONTENT_WIDTH};
 use super::{chart, Email, Image};
-use crate::routes::monitor_engine::{fmt_num, minutes_label, parse_group_key, Comparator, Detection, MonitorOptions};
+use crate::routes::monitor_engine::{fmt_num, fmt_value, minutes_label, parse_group_key, Comparator, Detection, MonitorOptions};
 
 pub(crate) const GRAPH_CID: &str = "graph@observecraft";
 
@@ -88,19 +88,36 @@ fn monitor_lead(f: &MonitorFacts) -> Vec<Run> {
         ("nodata", _, None) => vec![Run::Plain("No data has arrived.".into())],
         ("alert", Some(v), Some(o)) => vec![
             Run::Plain(format!("{what} is ")),
-            Run::Strong(fmt_num(v)),
+            Run::Strong(f.options.map_or_else(|| fmt_num(v), |o| fmt_value(v, o))),
             Run::Plain(format!(", {} the alert threshold of {}{window}.", relation(o.comparator), fmt_num(o.thresholds.critical))),
         ],
         ("warn", Some(v), Some(o)) => vec![
             Run::Plain(format!("{what} is ")),
-            Run::Strong(fmt_num(v)),
+            Run::Strong(f.options.map_or_else(|| fmt_num(v), |o| fmt_value(v, o))),
             Run::Plain(format!(", {} the warning threshold of {}{window}.", relation(o.comparator), fmt_num(o.thresholds.warning.unwrap_or(o.thresholds.critical)))),
         ],
-        ("ok", Some(v), Some(o)) => vec![Run::Plain(format!("{what} is back to ")), Run::Strong(fmt_num(v)), Run::Plain(format!(", within the alert threshold of {}{window}.", fmt_num(o.thresholds.critical)))],
+        ("ok", Some(v), Some(o)) => vec![Run::Plain(format!("{what} is back to ")), Run::Strong(f.options.map_or_else(|| fmt_num(v), |o| fmt_value(v, o))), Run::Plain(format!(", within the alert threshold of {}{window}.", fmt_num(o.thresholds.critical)))],
         ("ok", _, _) => vec![Run::Plain("The monitor is back to OK.".into())],
-        (_, Some(v), _) => vec![Run::Plain(format!("{what} is ")), Run::Strong(fmt_num(v)), Run::Plain(".".into())],
+        (_, Some(v), _) => vec![Run::Plain(format!("{what} is ")), Run::Strong(f.options.map_or_else(|| fmt_num(v), |o| fmt_value(v, o))), Run::Plain(".".into())],
         (to, None, _) => vec![Run::Plain(format!("The monitor is in {}.", state_label(to)))],
     }
+}
+
+/// A message without the mentions that end it: the email lists who was notified in its table.
+fn without_mentions<'a>(message: &'a str, notified: &[String]) -> &'a str {
+    let mut m = message.trim_end();
+    while let Some(at) = m.rfind(char::is_whitespace).map(|i| i + m[i..].chars().next().map_or(1, char::len_utf8)).or((!m.is_empty()).then_some(0)) {
+        if !m[at..].strip_prefix('@').is_some_and(|h| notified.iter().any(|n| n == h)) {
+            break;
+        }
+        m = m[..at].trim_end();
+    }
+    m
+}
+
+/// `@slack-alerts`, but a person's address as it is.
+fn handle(recipient: &str) -> String {
+    if recipient.contains('@') { recipient.to_string() } else { format!("@{recipient}") }
 }
 
 fn group_tags(group: &str) -> Vec<String> {
@@ -125,7 +142,7 @@ pub(crate) fn monitor(public_url: &str, subject: &str, f: &MonitorFacts, graph: 
         rows.push(Row::Pair("Since".into(), Cell::Text(when(f.at))));
     }
     if !f.notified.is_empty() {
-        rows.push(Row::Pair("Notified".into(), Cell::Text(f.notified.iter().map(|r| format!("@{r}")).collect::<Vec<_>>().join(" · "))));
+        rows.push(Row::Pair("Notified".into(), Cell::Text(f.notified.iter().map(|r| handle(r)).collect::<Vec<_>>().join(" · "))));
     }
     let mut buttons = vec![Button::new("View monitor", link.clone(), ButtonStyle::Primary)];
     if f.kind == "apm" {
@@ -147,7 +164,7 @@ pub(crate) fn monitor(public_url: &str, subject: &str, f: &MonitorFacts, graph: 
         band,
         title: f.name.to_string(),
         lead: monitor_lead(f),
-        message: Some(f.message.to_string()),
+        message: Some(without_mentions(f.message, f.notified).to_string()),
         picture,
         rows,
         buttons,
@@ -443,7 +460,9 @@ pub(crate) mod tests {
         assert!(!e.text.starts_with("[Triggered]"));
         assert!(e.text.contains("The value is 7.1, above the alert threshold of 5 (avg over the last 5m)."));
         assert!(e.text.contains("Group: env:prod service:order-service\n"));
-        assert!(e.text.contains("Notified: @ana@example.com · @oncall-checkout\n"));
+        assert!(e.text.contains("Notified: ana@example.com · @oncall-checkout\n"));
+        // Who is notified is said once: the mentions that end the message are left out of it.
+        assert!(e.text.contains("runbooks/order-service\n"), "{}", e.text);
         assert!(e.text.contains("Since: 15:02 UTC · 16 Nov 2026\n"));
         assert!(e.text.contains("View monitor: https://oc.example.com/monitors/12\n"));
         assert!(e.text.contains("Open traces: https://oc.example.com/apm/traces?query=env%3Aprod+service%3Aorder-service\n"));
@@ -473,6 +492,15 @@ pub(crate) mod tests {
             let f = facts(to, &o, &[]);
             assert!(monitor("https://oc.example.com", "s", &f, None).html.contains(&format!("bgcolor=\"{color}\"")));
         }
+    }
+
+    #[test]
+    fn only_the_mentions_that_end_a_message_are_left_out() {
+        let notified = vec!["ana@example.com".to_string(), "slack-alerts".to_string()];
+        assert_eq!(without_mentions("Disk is full.\n\n@ana@example.com @slack-alerts", &notified), "Disk is full.");
+        assert_eq!(without_mentions("Ask @ana@example.com first.", &notified), "Ask @ana@example.com first.");
+        assert_eq!(without_mentions("Disk is full. @someone-else", &notified), "Disk is full. @someone-else");
+        assert_eq!(without_mentions("@ana@example.com", &notified), "");
     }
 
     #[test]

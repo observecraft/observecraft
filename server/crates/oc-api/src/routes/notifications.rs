@@ -202,10 +202,19 @@ pub(crate) struct EventFacts {
 }
 
 impl Notice {
+    /// The monitor's name with its group's values (`{{host.name}}`).
+    pub(crate) fn name(&self) -> String {
+        super::monitor_engine::alert_name(&self.monitor_name, &super::monitor_engine::parse_group_key(&self.group))
+    }
+
     pub(crate) fn title(&self) -> String {
         let what = templates::state_label(&self.to);
-        let group = if self.group.is_empty() || self.group == "*" { String::new() } else { format!(" on {}", self.group) };
-        format!("{}[{what}] {}{group}", if self.test { "[Test] " } else { "" }, self.monitor_name)
+        // A name that already says the whole group doesn't repeat it.
+        let tags = super::monitor_engine::parse_group_key(&self.group);
+        let name = self.monitor_name.replace(' ', "");
+        let named = !tags.is_empty() && tags.keys().all(|k| name.contains(&format!("{{{{{k}.name}}}}")));
+        let group = if self.group.is_empty() || self.group == "*" || named { String::new() } else { format!(" on {}", self.group) };
+        format!("{}[{what}] {}{group}", if self.test { "[Test] " } else { "" }, self.name())
     }
 }
 
@@ -235,9 +244,10 @@ impl Notice {
     pub(crate) fn email(&self, public_url: &str, domain: &str, graph: Option<Vec<u8>>) -> Email {
         let options: Option<super::monitor_engine::MonitorOptions> = self.facts.definition.as_ref().and_then(|d| serde_json::from_value(d.clone()).ok());
         let query = options.as_ref().map(|o| o.full_query(&self.facts.query)).unwrap_or_else(|| self.facts.query.clone());
+        let name = self.name();
         let facts = templates::MonitorFacts {
             monitor_id: self.monitor_id,
-            name: &self.monitor_name,
+            name: &name,
             kind: &self.facts.kind,
             priority: self.priority,
             group: &self.group,
@@ -628,6 +638,19 @@ mod tests {
         assert_eq!(subject("nodata"), "[No data] High error rate on service:billing");
         assert_eq!(subject("ok"), "[Recovered] High error rate on service:billing");
         assert_eq!(Notice { test: true, ..notice("ok", "alert") }.title(), "[Test] [Triggered] High error rate on service:billing");
+    }
+
+    #[test]
+    fn a_name_with_the_groups_value_is_filled_in_and_not_followed_by_the_group() {
+        let n = Notice { monitor_name: "Errors on {{service.name}}".into(), ..notice("ok", "alert") };
+        assert_eq!(n.title(), "[Triggered] Errors on billing");
+        let e = n.email("https://oc.example.com", "oc.example.com", None);
+        assert!(!e.html.contains("{{") && e.text.contains("\nErrors on billing\n"), "{}", e.text);
+        // A name that says part of the group is followed by all of it.
+        let part = Notice { group: "env:prod,service:billing".into(), ..n };
+        assert_eq!(part.title(), "[Triggered] Errors on billing on env:prod,service:billing");
+        // Neither is a group that isn't made of tags lost.
+        assert_eq!(Notice { group: "checkout".into(), ..part }.title(), "[Triggered] Errors on {{service.name}} on checkout");
     }
 
     #[test]

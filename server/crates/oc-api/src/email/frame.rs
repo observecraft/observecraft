@@ -176,8 +176,14 @@ fn runs_text(runs: &[Run]) -> String {
     runs.iter().map(|r| match r { Run::Plain(t) | Run::Strong(t) => t.as_str() }).collect()
 }
 
+/// A code chip. A long query wraps after its punctuation, not in the middle of a metric's name.
 fn code_html(s: &str) -> String {
-    format!("<code style=\"font-family:{MONO};font-size:12px;background:#f1f5f4;color:{INK};padding:1px 5px;border-radius:4px;word-break:break-word;overflow-wrap:anywhere;\">{}</code>", escape(s))
+    let parts: Vec<String> = s.split_inclusive(['.', ',', ')', '}']).map(|p| if p.ends_with(['.', ',', ')', '}']) { format!("{}<wbr>", escape(p)) } else { escape(p) }).collect();
+    format!(
+        "<code style=\"font-family:{MONO};font-size:12px;background:#f1f5f4;color:{INK};padding:1px 5px;border-radius:4px;overflow-wrap:anywhere;\
+         -webkit-box-decoration-break:clone;box-decoration-break:clone;\">{}</code>",
+        parts.concat()
+    )
 }
 
 fn cell_html(c: &Cell) -> String {
@@ -221,7 +227,7 @@ impl Frame {
         let _ = write!(
             h,
             "<tr><td class=\"oc-pad\" style=\"padding:16px 22px;border-bottom:1px solid {LINE};\"><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>\
-             <td style=\"padding-right:8px;vertical-align:middle;\"><img src=\"cid:{LOGO_CID}\" width=\"24\" height=\"24\" alt=\"\" style=\"display:block;border:0;outline:none;\"></td>\
+             <td width=\"24\" style=\"width:24px;padding-right:8px;vertical-align:middle;\"><img src=\"cid:{LOGO_CID}\" width=\"24\" height=\"24\" alt=\"\" style=\"display:block;width:24px;height:24px;max-width:24px;margin:0;border:0;outline:none;\"></td>\
              <td style=\"font-family:{FONT};font-size:15px;line-height:24px;font-weight:700;color:#073f3d;vertical-align:middle;\">{}</td></tr></table></td></tr>",
             self.product.name()
         );
@@ -248,12 +254,13 @@ impl Frame {
         if let Some(p) = &self.picture {
             let _ = write!(
                 h,
-                "<img src=\"cid:{}\" width=\"{}\" height=\"{}\" alt=\"{}\" style=\"display:block;width:100%;max-width:{}px;height:auto;margin:16px 0 0;border:1px solid {LINE};border-radius:6px;\">",
+                "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"width:100%;table-layout:fixed;border-collapse:collapse;\"><tr>\
+                 <td align=\"left\" style=\"padding:16px 0 0;font-size:0;line-height:0;\"><img src=\"cid:{}\" width=\"{}\" height=\"{}\" alt=\"{}\" \
+                 style=\"display:block;width:100%;max-width:100%;height:auto;margin:0;border:0;outline:none;\"></td></tr></table>",
                 escape(&p.cid),
                 p.width,
                 p.height,
-                escape(&p.alt),
-                p.width
+                escape(&p.alt)
             );
         }
         if !self.rows.is_empty() {
@@ -263,7 +270,7 @@ impl Frame {
                     Row::Pair(k, v) => {
                         let _ = write!(
                             h,
-                            "<tr><td width=\"34%\" style=\"width:34%;padding:6px 12px 6px 0;border-top:1px solid {LINE};vertical-align:top;font-family:{FONT};font-size:13px;line-height:1.45;color:{MUTED};\">{}</td>\
+                            "<tr><td width=\"96\" style=\"width:96px;padding:6px 12px 6px 0;border-top:1px solid {LINE};vertical-align:top;font-family:{FONT};font-size:13px;line-height:1.45;color:{MUTED};\">{}</td>\
                              <td style=\"padding:6px 0;border-top:1px solid {LINE};vertical-align:top;font-family:{FONT};font-size:13px;line-height:1.45;color:{INK};word-break:break-word;\">{}</td></tr>",
                             escape(k),
                             cell_html(v)
@@ -382,6 +389,29 @@ mod tests {
         assert!(t.contains("Group: service:<order-service>\n"));
         assert!(t.contains("View monitor: https://oc.example.com/monitors/1\n"));
         assert!(t.ends_with("You get this because the monitor mentions you. Notification settings: https://oc.example.com/account/profile?section=email\n"));
+    }
+
+    /// Some mail clients ignore an image's width attribute and margins (the logo filled the header at its natural size,
+    /// the graph hung out of the card): sizes are inline styles, spacing is the padding of a cell.
+    #[test]
+    fn pictures_keep_their_size_and_place_in_clients_that_restyle_images() {
+        let mut f = frame("t", "m");
+        f.picture = Some(Picture { cid: "graph@x".into(), alt: "graph".into(), width: 516, height: 120 });
+        let html = f.html("s");
+        let img = |cid: &str| {
+            let at = html.find(&format!("<img src=\"cid:{cid}\"")).expect("image");
+            html[at..].split('>').next().unwrap().to_string()
+        };
+        assert!(img(LOGO_CID).contains("width:24px;height:24px;max-width:24px"), "{}", img(LOGO_CID));
+        let graph = img("graph@x");
+        assert!(graph.contains("max-width:100%") && graph.contains("margin:0"), "{graph}");
+        assert!(html.contains("padding:16px 0 0;font-size:0;line-height:0;\"><img src=\"cid:graph@x\""));
+    }
+
+    #[test]
+    fn a_long_query_breaks_after_its_punctuation() {
+        assert!(code_html("avg(last_10m):max:a.disk.used_pct{*} by {replica}").contains("avg(last_10m)<wbr>:max:a.<wbr>disk.<wbr>used_pct{*}<wbr> by {replica}<wbr></code>"));
+        assert!(code_html("<b>.x").contains("&lt;b&gt;.<wbr>x"));
     }
 
     #[test]

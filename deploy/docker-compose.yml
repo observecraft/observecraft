@@ -276,6 +276,10 @@ services:
       OC_INTAKE_PROFILES_URL: http://server:8090/ingest/profiles
       OC_INTAKE_FLAG_EVALUATIONS_URL: http://server:8090/ingest/feature-flag-evaluations
       OC_INTAKE_CONNECTORS_URL: http://server:8090/ingest/connectors
+      OC_INTAKE_APM_TELEMETRY_URL: http://server:8090/ingest/apm-telemetry
+      OC_INTAKE_SBOM_URL: http://server:8090/ingest/sbom
+      OC_INTAKE_CODE_SCANS_URL: http://server:8090/ingest/code-scans
+      OC_INTAKE_AUTOSCALING_URL: http://server:8090/ingest/autoscaling-recommendation
       OC_INTERNAL_TOKEN: ${OC_INTERNAL_TOKEN:-}
     ports:
       - "4318:4318"

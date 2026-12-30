@@ -49,6 +49,9 @@ spec:
             # Profiler uploads go to the server's internal listener.
             - { name: OC_INTAKE_PROFILES_URL, value: "http://{{ $fullname }}-server:8090/ingest/profiles" }
             - { name: OC_INTAKE_SBOM_URL, value: "http://{{ $fullname }}-server:8090/ingest/sbom" }
+            # The tracers' libraries and uploaded code scans (Code Security).
+            - { name: OC_INTAKE_APM_TELEMETRY_URL, value: "http://{{ $fullname }}-server:8090/ingest/apm-telemetry" }
+            - { name: OC_INTAKE_CODE_SCANS_URL, value: "http://{{ $fullname }}-server:8090/ingest/code-scans" }
             # The Cluster Agent's external recommender calls (Kubernetes → Autoscaling).
             - { name: OC_INTAKE_AUTOSCALING_URL, value: "http://{{ $fullname }}-server:8090/ingest/autoscaling-recommendation" }
             - { name: OC_INTAKE_CONNECTORS_URL, value: "http://{{ $fullname }}-server:8090/ingest/connectors" }
